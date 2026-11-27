@@ -7032,3 +7032,7 @@ mod bake_flip_tests {
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
     }
 }
+
+#[cfg(test)]
+#[path = "d2_gpu.rs"]
+mod d2_gpu;
