@@ -68,13 +68,15 @@ fn d2_placed_readback_retains_recorded_bindings() {
     let list = host.new_list().unwrap();
     let mut guest = [[0u64; 4]; 2];
     let resource = [1, 0, 0, 0, 4096, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
-    // SAFETY: resources, the root and the heap stay live through both dispatches and the fence.
-    unsafe {
-        list.list.SetPipelineState(&pso);
-        list.list.SetComputeRootSignature(&root);
-        list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
-    }
-    for (pass, pair) in addrs.chunks_exact(2).enumerate() {
+    let bind = |list: &crate::host::HostList| {
+            // SAFETY: resources, the root and the heap stay live through both dispatches and the fence.
+        unsafe {
+            list.list.SetPipelineState(&pso);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+        }
+    };
+    let record = |list: &crate::host::HostList, guest: &mut [[u64; 4]; 2], pass: usize, pair: &[u64]| {
         for (uav, &addr) in pair.iter().enumerate() {
             let n = (pass * 2 + uav) as u32;
             let handle = guest[uav].as_mut_ptr() as u64;
@@ -95,9 +97,9 @@ fn d2_placed_readback_retains_recorded_bindings() {
             let view = crate::descriptor::view(handle).expect("resolved placed record");
             heap.make_at(first + n, &view);
             let (copy, at, len) = buffer_copy(&view).expect("placed buffer shadow");
-            copy.refresh(&list, at, len);
+            copy.refresh(list, at, len);
             if uav != 0 {
-                copy.gpu_writes(&list, at, len);
+                copy.gpu_writes(list, at, len);
             }
         }
         // SAFETY: these are distinct populated slots, which the next guest rewrite does not touch.
@@ -106,6 +108,10 @@ fn d2_placed_readback_retains_recorded_bindings() {
             list.list.SetComputeRootDescriptorTable(1, heap.gpu_handle(first + pass as u32 * 2 + 1));
             list.list.Dispatch(1, 1, 1);
         }
+    };
+    bind(&list);
+    for (pass, pair) in addrs.chunks_exact(2).enumerate() {
+        record(&list, &mut guest, pass, pair);
     }
     // Releasing the old guest identities must not invalidate already-recorded native slots.
     for &addr in &addrs[..2] {
@@ -116,6 +122,23 @@ fn d2_placed_readback_retains_recorded_bindings() {
     let values = [backing.0[old_out] as u32, backing.0[new_out] as u32];
     assert_eq!(values, [0xb48796e1, 0xf0c3d22d]);
     eprintln!("D2 readback={values:08x?}");
+
+    drop(list);
+    // Both old guest mappings have been unregistered and the first native list
+    // completed. Register new identities at the same backing addresses.
+    backing.0[a] = 0xaabbccdd;
+    backing.0[old_out] = 0;
+    for &addr in &addrs[..2] {
+        shadow::register(addr as usize, addr, 4096);
+    }
+    let remapped = host.new_list().unwrap();
+    bind(&remapped);
+    record(&remapped, &mut guest, 0, &addrs[..2]);
+    remapped.close();
+    host.execute_sync_internal(&remapped);
+    assert_eq!(backing.0[old_out] as u32, 0x0f1e6978);
+    assert_eq!(backing.0[new_out] as u32, values[1]);
+    eprintln!("D2 reused-address readback={:08x}", backing.0[old_out]);
     // SAFETY: the queue has completed, and messages are read into aligned owned buffers.
     unsafe {
         for i in 0..info.GetNumStoredMessagesAllowedByRetrievalFilter() {
