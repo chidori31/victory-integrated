@@ -247,6 +247,27 @@ impl<B: Clone> Pool<B> {
         }
         // A failed 64 MiB block must not trigger another driver call for each
         // small texture. Existing free ranges remain usable during backoff.
+        #[cfg(feature = "diagnostics")]
+        if crate::switch::on("VICTORY_POOL_TRACE") {
+            static EVENTS: AtomicU64 = AtomicU64::new(0);
+            let event = EVENTS.fetch_add(1, Ordering::Relaxed);
+            if event < 64 || event.is_power_of_two() {
+                let mut free = 0;
+                let mut largest = 0;
+                let mut empty = 0;
+                for block in self.blocks.iter().flatten() {
+                    empty += usize::from(block.free.whole(BLOCK));
+                    for (&start, &bytes) in &block.free.0 {
+                        free += bytes;
+                        largest = largest.max((start + bytes).saturating_sub(start.next_multiple_of(align)));
+                    }
+                }
+                tracing::info!(target: "victory_gpu::pool_probe", event, pool = std::any::type_name::<B>(),
+                    len, align, reused = found.is_some(), growth_needed = found.is_none(),
+                    backoff = now < self.retry_growth_at, allocated = self.blocks() as u64 * BLOCK,
+                    free, largest_aligned = largest, empty, ahead = ripe.ahead, "pool admission");
+            }
+        }
         let (i, start) = match found {
             Some(found) => found,
             None => {
@@ -279,7 +300,19 @@ impl<B: Clone> Pool<B> {
         if now < self.retry_growth_at {
             return None;
         }
+        #[cfg(feature = "diagnostics")]
+        let start = crate::switch::on("VICTORY_POOL_TRACE").then(std::time::Instant::now);
         let block = make();
+        #[cfg(feature = "diagnostics")]
+        if let Some(start) = start {
+            static GROW: AtomicU64 = AtomicU64::new(0);
+            let event = GROW.fetch_add(1, Ordering::Relaxed);
+            if event < 64 || event.is_power_of_two() {
+                tracing::info!(target: "victory_gpu::pool_probe", event, pool = std::any::type_name::<B>(),
+                    success = block.is_some(), bytes = BLOCK, elapsed_us = start.elapsed().as_micros() as u64,
+                    "pool growth result");
+            }
+        }
         if block.is_none() {
             self.retry_growth_at = now.saturating_add(500);
         }
@@ -891,4 +924,21 @@ mod tests {
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
     }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+fn night_m4_fragmentation_charges_another_block() {
+
+    let mib = 1 << 20;
+    let mut pool = Pool::new(2);
+    let mut next = 0;
+    let mut make = || { next += 1; Some(next) };
+    let p: Vec<_> = (0..4).map(|_| pool.take(16 * mib, 65536, 0, &mut make).unwrap().0).collect();
+    pool.give(p[0], 1);
+    pool.give(p[2], 1);
+    assert_eq!(pool.blocks(), 1);
+    let (_, _, _) = pool.take(24 * mib, 65536, 2, make).unwrap();
+    assert_eq!(pool.blocks(), 2);
+    eprintln!("M4 requested_mib=24 free_before_mib=32 largest_mib=16 growth_mib=64");
 }
