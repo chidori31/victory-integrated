@@ -6494,6 +6494,35 @@ mod tests {
         assert_eq!(slots(u64::MAX), [2]);
     }
 
+    #[test]
+    fn night_t1_two_heaps_observe_the_same_remap() {
+        let heap = HostHeap::new(false, 8).expect("GPU heap A");
+        let other = HostHeap::new(false, 8).expect("GPU heap B");
+        // 64x64 BC7, one mip, at an address no test and no title uses.
+        let at = 0x7fed_4000_0000u64;
+        let view = |address: u64, width: u32| {
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, width, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        let len = crate::resource::placed_bytes(&[3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0]).unwrap();
+        assert!(heap.note_buffer(1, Some(&view(at, 64)), false).is_empty());
+        assert!(other.note_buffer(3, Some(&view(at, 64)), false).is_empty());
+        for (h, slot) in [(&heap, 1), (&other, 3)] {
+            let write = h.texture_slots_due(u64::MAX, 8).0[0].1;
+            h.texture_slot_done(slot, write, None);
+        }
+        for frame in [50, 52] {
+            remapped(at as usize, len as usize);
+            for (h, slot) in [(&heap, 1), (&other, 3)] {
+                assert_eq!(h.texture_slots_remapped(frame), 1);
+                let (index, write) = h.texture_slots_due(frame + 1, 8).0[0];
+                assert_eq!(index, slot);
+                h.texture_slot_done(slot, write, None);
+            }
+        }
+    }
+
     /// A write of no placed texture view forgets the slot in the spans
     /// whether it goes by their lock or not (`spans_quick`): slots that are
     /// in them stay marked, also one another's view made stale.
