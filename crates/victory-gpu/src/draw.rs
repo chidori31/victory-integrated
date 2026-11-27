@@ -515,6 +515,7 @@ pub(crate) struct State {
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
     host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
+    resolved_targets: ResolvedTargets,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -1103,6 +1104,30 @@ pub(crate) fn dispatched() -> u64 {
 
 /// What a render target or depth view of the host is made from: the host
 /// texture, and [`crate::descriptor::RtvRecord::key`].
+#[derive(Default)]
+struct ResolvedTargets {
+    colors: Vec<(Option<ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>)>,
+    depth: Option<(ID3D12Resource, Option<D3D12_DEPTH_STENCIL_VIEW_DESC>)>,
+}
+
+impl ResolvedTargets {
+    fn bind(&self, host: &crate::host::Host, list: &HostList) {
+        let rtvs: Vec<_> = self.colors.iter()
+            .map(|(texture, desc)| host.rtv(texture.as_ref(), desc.as_ref()))
+            .collect();
+        let dsv = self.depth.as_ref().map(|(texture, desc)| host.dsv(texture, desc.as_ref()));
+        // SAFETY: the resources are retained and the CPU descriptors were just created.
+        unsafe {
+            list.list.OMSetRenderTargets(
+                rtvs.len() as u32,
+                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                false,
+                dsv.as_ref().map(std::ptr::from_ref),
+            )
+        };
+    }
+}
+
 type TargetKey = (usize, (usize, [u32; 7]));
 
 /// The host address of a root view: its buffer's host copy, or for a
@@ -1505,17 +1530,12 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
-        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
-        // SAFETY: an open list; the views were just made.
-        unsafe {
-            list.list.OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                false,
-                dsv.as_ref().map(std::ptr::from_ref),
-            )
-        };
+        self.resolved_targets.colors.clear();
+        self.resolved_targets.colors.extend(
+            views.into_iter().map(|(texture, desc)| (texture.cloned(), desc)),
+        );
+        self.resolved_targets.depth = dsv.map(|(texture, record)| (texture.clone(), record.depth_desc()));
+        self.resolved_targets.bind(host, list);
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
@@ -1836,7 +1856,9 @@ impl State {
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
+            if !list.depth_access(self.depth as This, self.depth_state != DEPTH_READ) {
+                return false;
+            }
             // A view that writes neither plane keeps the texture readable:
             // the depth read state, together with the shader read states
             // if this draw's shaders read the same texture (the write state
@@ -1857,6 +1879,22 @@ impl State {
         true
     }
 
+    /// The internal plane draw changes native state without changing the guest's bindings.
+    fn restore_after_plane(&mut self, list: &HostList) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps_set = false;
+        if self.targets_set && let Some(host) = crate::host::host() {
+            self.resolved_targets.bind(host, list);
+        }
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        crate::draw::viewports(list, &self.viewports);
+        let rects = std::mem::take(&mut self.scissors);
+        self.set_scissors(list, &rects);
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -1865,6 +1903,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        list.start_twin_command();
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -1879,6 +1918,35 @@ impl State {
         {
             once!("a dispatch without a view heap that needs one gets the title's");
             self.heaps[0] = heap;
+        }
+        // The depth target a draw only tests, for the views of it that the
+        // draw's shaders read (`readable`).
+        let tested = if !compute && self.depth_state == DEPTH_READ {
+            self.depth
+        } else {
+            0
+        };
+        TESTED_DEPTH.set((tested, false));
+        let may_index_heap = list.has_pending_planes()
+            && p.stages.iter().any(|stage| stage.translated().may_index_heap);
+        let changed = list.before_shader(may_index_heap);
+        if !compute && self.depth != 0 && list.has_pending_planes() {
+            list.prepare_named_plane(self.depth as This);
+        }
+        // Resolve explicit table readers before binding native state that a conversion
+        // might overwrite. Keep the original one-table-preparation path when clean.
+        let mut prepared = Vec::new();
+        if list.has_pending_planes() {
+            for stage in &p.stages {
+                prepared.push(self.prepare_stage_tables(list, stage, compute));
+            }
+        }
+        let mut prepared = prepared.into_iter();
+        if list.before_shader(false) || changed {
+            self.restore_after_plane(list);
+        }
+        if list.plane_read_failed() {
+            return false;
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
@@ -1921,14 +1989,6 @@ impl State {
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
-        // The depth target a draw only tests, for the views of it that the
-        // draw's shaders read (`readable`).
-        let tested = if !compute && self.depth_state == DEPTH_READ {
-            self.depth
-        } else {
-            0
-        };
-        TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -1952,12 +2012,7 @@ impl State {
         }
         for stage in &p.stages {
             let t = stage.translated();
-            STORES.set(t.stores);
-            if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
-                crate::picked::runs_in(list);
-            }
-            let made = self.tables(list, &t.tables, compute);
-            STORES.set(true);
+            let made = prepared.next().unwrap_or_else(|| self.prepare_stage_tables(list, stage, compute));
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
@@ -2151,10 +2206,23 @@ impl State {
                 }
             }
         }
-        // Depth textures it writes through unordered access: their colour
-        // twins hold what they lack from here on.
-        list.twins_written();
         true
+    }
+
+    fn prepare_stage_tables(
+        &mut self,
+        list: &HostList,
+        stage: &crate::pipeline::host::Stage,
+        compute: bool,
+    ) -> Few<(u8, u32), 16> {
+        let translated = stage.translated();
+        STORES.set(translated.stores);
+        if translated.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &translated.picks) {
+            crate::picked::runs_in(list);
+        }
+        let made = self.tables(list, &translated.tables, compute);
+        STORES.set(true);
+        made
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's
@@ -3753,6 +3821,9 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        if x != 0 && y != 0 && z != 0 {
+            list.twins_written();
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4297,6 +4368,9 @@ impl State {
                     }
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    if x != 0 {
+                        list.twins_written();
+                    }
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -4785,6 +4859,9 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if count != 0 && instances != 0 {
+                list.twins_written();
+            }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -4971,6 +5048,9 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            if indices != 0 && instances != 0 {
+                list.twins_written();
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5337,6 +5417,9 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+        if !joined && max != 0 {
+            list.twins_written();
+        }
         if kind == DISPATCH {
             self.buffers_written();
         } else {

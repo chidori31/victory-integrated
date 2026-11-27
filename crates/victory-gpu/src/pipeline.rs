@@ -68,6 +68,20 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
 }
 
+
+#[cfg(all(windows, test))]
+impl Shader {
+    pub(crate) fn synthetic(translated: Translated) -> Arc<Self> {
+        Arc::new(Self {
+            stage: "pixel",
+            hash: "g1-root-args".into(),
+            container: Vec::new(),
+            ambient: None,
+            translated: OnceLock::from(Some(translated)),
+        })
+    }
+}
+
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)
@@ -131,6 +145,8 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
     pub(crate) tables: crate::draw::TablePlan,
+    /// The shader may read views beyond its named table entries.
+    pub(crate) may_index_heap: bool,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
@@ -213,6 +229,10 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let may_index_heap = programs.is_empty()
+        || programs.iter().any(|program| {
+            program.layout.iter().any(|param| param.root == victory_shader::RootType::ResourceHeap)
+        });
     let used = programs
         .into_iter()
         .find(|p| {
@@ -229,6 +249,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         threads,
         used,
         tables,
+        may_index_heap,
         stores,
         stores_by_address,
         picks: Default::default(),

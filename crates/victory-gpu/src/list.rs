@@ -1004,8 +1004,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 crate::texture::upload(list, src, from);
             }
             // Depth textures shaders also write: what they wrote, first.
-            list.twin_use(dst, false, true);
-            list.twin_use(src, false, false);
+            if !list.depth_access(src, false) || !list.depth_access(dst, true) {
+                return;
+            }
             // A destination made level by level gets its levels' memory
             // ahead of this list (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, None);
@@ -1162,7 +1163,9 @@ extern "system" fn copy_texture_region(
                 && src.kind != FOOTPRINT
                 && dst.kind != FOOTPRINT
                 && src.footprint.offset as u32 == dst.footprint.offset as u32;
-            list.twin_use(src.resource, false, false);
+            if !list.depth_access(src.resource, false) {
+                return;
+            }
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
             }
@@ -1173,7 +1176,9 @@ extern "system" fn copy_texture_region(
         }
         // A depth texture shaders also write: what they wrote, first (the
         // source above too).
-        list.twin_use(dst.resource, false, true);
+        if !list.depth_access(dst.resource, true) {
+            return;
+        }
         // The first copy into a texture of the title's: what it does not
         // write is zeros, as in a texture that was an allocation of its own
         // (`VICTORY_COPY_OVER_TITLE=title`: what title memory holds, which
@@ -1297,7 +1302,9 @@ fn read_back(
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
-    list.twin_use(src.resource, false, false);
+    if !list.depth_access(src.resource, false) {
+        return Err("depth plane conversion failed");
+    }
     if crate::texture::title_written(texture) {
         crate::texture::upload(list, src.resource, texture);
     }
@@ -1367,8 +1374,9 @@ extern "system" fn resolve(
             return;
         }
         // Depth textures shaders also write: what they wrote, first.
-        list.twin_use(dst, false, true);
-        list.twin_use(src, false, false);
+        if !list.depth_access(src, false) || !list.depth_access(dst, true) {
+            return;
+        }
         // As for a copy (`crate::tiles`).
         crate::texture::card_writes(list, dst, to, Some(dst_sub));
         ensure_state(list, dst, RESOLVE_DEST);
@@ -1494,7 +1502,9 @@ extern "system" fn clear_dsv(
         const DEPTH_WRITE: u32 = 0x10;
         // A depth texture shaders also write: what they wrote, first (the
         // clear may be of one slice or of some rectangles).
-        list.twin_use(record.resource, false, true);
+        if !list.depth_access(record.resource, true) {
+            return;
+        }
         ensure_state(list, record.resource, DEPTH_WRITE);
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -875,9 +875,13 @@ fn create() -> windows::core::Result<Host> {
                     d1.SetEnableGPUBasedValidation(true);
                 }
                 if let Ok(d2) = l.cast::<ID3D12Debug2>() {
-                    d2.SetGPUBasedValidationFlags(
-                        D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING,
-                    );
+                    let flags = if cfg!(test) && crate::switch::on("G1_GBV_FULL_TRACKING") {
+                        D3D12_GPU_BASED_VALIDATION_FLAGS_NONE
+                    } else {
+                        D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING
+                    };
+                    d2.SetGPUBasedValidationFlags(flags);
+                    tracing::info!(?flags, "GPU-based validation flags");
                 }
                 tracing::info!("GPU-based validation on");
             }
@@ -1240,6 +1244,13 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    pending_planes: AtomicU32,
+    speculative_uav: AtomicBool,
+    plane_read_failed: AtomicBool,
+    plane_changed_state: AtomicBool,
+    plane_views: Mutex<Vec<PlaneViewPage>>,
+    #[cfg(test)]
+    plane_page_limit: AtomicU32,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
@@ -1367,9 +1378,8 @@ struct TwinUse {
     behind: [Option<bool>; 2],
     /// The draw or dispatch being prepared writes the twin.
     writing: bool,
-    /// The depth plane's twin holds what the plane lacks although the list
-    /// copied the twins since: the plane's pass waits for the list's close.
-    late: bool,
+    /// Immutable source descriptors in this list's pages, indexed by slice and mip.
+    views: Option<(ID3D12DescriptorHeap, u32)>,
 }
 
 /// The pass that draws the twin of a depth plane into the plane: one
@@ -1408,20 +1418,30 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with one or two
-/// passes a frame the ring is far from coming round.
+/// Default page size. Test builds can select a smaller page to stress rollover.
 const PLANE_VIEWS: u32 = 256;
 
-/// What the pass draws with: the heap of its views of twins, and per kind
-/// of twin (16-bit steps or floats) and depth format the root signature
-/// and pipeline, made when first needed (`None`: the host refused).
+struct PlaneViewPage {
+    heap: ID3D12DescriptorHeap,
+    used: u32,
+    capacity: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PlaneReason {
+    Named,
+    Indexed,
+    Close,
+}
+
+/// Successful conversions and logical source-plane bytes by reason.
+static PLANE_WORK: [[AtomicU64; 2]; 3] =
+    [const { [const { AtomicU64::new(0) }; 2] }; 3];
+static PLANE_MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// Per kind of twin and depth format, the root signature and pipeline.
 struct PlanePass {
-    views: ID3D12DescriptorHeap,
-    cpu: usize,
-    gpu: u64,
     step: u32,
-    next: AtomicU32,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -1439,26 +1459,9 @@ fn plane_pass() -> Option<&'static PlanePass> {
     PASS.get_or_init(|| {
         let host = host()?;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        // SAFETY: plain heap creation and queries.
-        unsafe {
-            let views: ID3D12DescriptorHeap = host
-                .device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: kind,
-                    NumDescriptors: PLANE_VIEWS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-                .ok()?;
-            Some(PlanePass {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
-                step: host.device.GetDescriptorHandleIncrementSize(kind),
-                views,
-                next: AtomicU32::new(0),
-                made: Mutex::default(),
-            })
-        }
+        // SAFETY: the device lives as long as the process.
+        let step = unsafe { host.device.GetDescriptorHandleIncrementSize(kind) };
+        Some(PlanePass { step, made: Mutex::default() })
     })
     .as_ref()
 }
@@ -1585,15 +1588,17 @@ impl PlanePass {
 /// plane of `depth`, into that plane: `depth` in the depth-write state,
 /// `plane` readable by pixel shaders. The pass sets the list's descriptor
 /// heap, graphics root signature, pipeline, depth target, viewport,
-/// scissor and topology and puts none of them back: it is for a list that
-/// records nothing of the title's after it.
+/// scissor and topology. The caller invalidates the guest bindings before
+/// the next draw or dispatch.
 fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    host_list: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
-) {
+    key: usize,
+    reason: PlaneReason,
+) -> bool {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
+        return false;
     };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
@@ -1607,11 +1612,21 @@ fn record_plane_pass(
         typed => typed,
     });
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
-        return;
+        return false;
     };
-    for slice in 0..u32::from(of.DepthOrArraySize) {
-        for mip in 0..u32::from(of.MipLevels) {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+    let mips = u32::from(of.MipLevels);
+    let slices = u32::from(of.DepthOrArraySize);
+    let Some((heap, first, initialize)) = host_list.depth_plane_views(host, key, mips * slices) else {
+        return false;
+    };
+    let list = &host_list.list;
+    // SAFETY: this heap and its resources remain in the command list until retirement.
+    let (cpu_base, gpu_base) = unsafe {
+        (heap.GetCPUDescriptorHandleForHeapStart().ptr, heap.GetGPUDescriptorHandleForHeapStart().ptr)
+    };
+    for slice in 0..slices {
+        for mip in 0..mips {
+            let slot = first + slice * mips + mip;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -1641,17 +1656,18 @@ fn record_plane_pass(
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
             let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
+                ptr: cpu_base + (slot * pass.step) as usize,
             };
             let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
+                ptr: gpu_base + u64::from(slot * pass.step),
             };
             // SAFETY: an open list; a slot of our heap; live resources and
             // objects (the pass's own live as long as the process).
             unsafe {
-                host.device
-                    .CreateShaderResourceView(plane, Some(&view), cpu);
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+                if initialize {
+                    host.device.CreateShaderResourceView(plane, Some(&view), cpu);
+                }
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
                 list.SetGraphicsRootSignature(&root);
                 list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
@@ -1678,6 +1694,12 @@ fn record_plane_pass(
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
+    let bytes = (0..mips)
+        .map(|mip| (of.Width >> mip).max(1) * u64::from((of.Height >> mip).max(1)))
+        .sum::<u64>() * u64::from(slices) * if steps { 2 } else { 4 };
+    PLANE_WORK[reason as usize][0].fetch_add(1, Ordering::Relaxed);
+    PLANE_WORK[reason as usize][1].fetch_add(bytes, Ordering::Relaxed);
+    true
 }
 
 /// Records into `list` the copy of a depth texture into its colour twin
@@ -4255,6 +4277,13 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                pending_planes: AtomicU32::new(0),
+                speculative_uav: AtomicBool::new(false),
+                plane_read_failed: AtomicBool::new(false),
+                plane_changed_state: AtomicBool::new(false),
+                plane_views: Mutex::default(),
+                #[cfg(test)]
+                plane_page_limit: AtomicU32::new(PLANE_VIEWS),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -6582,6 +6611,11 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pending_planes.store(0, Ordering::Relaxed);
+        self.speculative_uav.store(false, Ordering::Relaxed);
+        self.plane_read_failed.store(false, Ordering::Relaxed);
+        self.plane_changed_state.store(false, Ordering::Relaxed);
+        self.plane_views.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6752,10 +6786,8 @@ impl HostList {
     /// unordered access state; the caller moves the depth texture to the
     /// state its use needs, as for any texture. A twin still ahead when the
     /// list closes is copied then (`twins_to_depth`).
-    /// shortcut: every depth target bound for a draw counts as written
-    /// (also when the draw only tests), and every unordered access view a
-    /// shader names as written; views a shader picks from the heap by a
-    /// computed index are not seen here at all.
+    /// Writable DSV bindings and declared UAV bindings conservatively count as
+    /// writes. Unbounded indexed reads are handled at the shader boundary.
     pub(crate) fn twin_use(
         &self,
         resource: crate::object::This,
@@ -6780,7 +6812,7 @@ impl HostList {
                 needs: [false; 2],
                 behind: [None; 2],
                 writing: false,
-                late: false,
+                views: None,
             });
         let was = (u.needs, u.behind, u.writing);
         let copy = match u.behind[side] {
@@ -6795,25 +6827,27 @@ impl HostList {
             // Shaders write the twin when the draw or dispatch runs: what
             // the same one reads of the depth texture is prepared before
             // (`twins_written`).
-            (true, true) => u.writing = true,
+            (true, true) => {
+                u.writing = true;
+                self.speculative_uav.store(true, Ordering::Relaxed);
+            }
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
         }
         if was != (u.needs, u.behind, u.writing) || copy || colour {
             self.changed_something();
         }
-        // shortcut: the depth plane's twin is not drawn into the plane
-        // here: the pass sets a pipeline and a target of ours, which a list
-        // still recording the title's commands cannot take. This use sees
-        // the plane as it was; the pass runs when the list closes
-        // (`twins_to_depth`). Counted.
-        if copy && !colour && twin.plane.is_some() {
-            u.late = true;
-            crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
-        }
         drop(twins);
         if copy {
+            self.flush_indirect();
             self.twin_copy(&depth, &twin, colour);
+            if !colour && twin.plane.is_some() {
+                if self.pass_plane(&depth, &twin, PlaneReason::Named) {
+                    self.pending_planes.fetch_sub(1, Ordering::Relaxed);
+                } else {
+                    self.retry_plane(&twin);
+                }
+            }
         } else if colour {
             self.settle(&twin.colour, UNORDERED_ACCESS);
         }
@@ -6824,24 +6858,90 @@ impl HostList {
         true
     }
 
+    /// Allocates immutable shader-visible slots. Every page belongs to this
+    /// host-list recording and is kept until its flight retires. Rollover
+    /// appends a page, leaving the earlier descriptors untouched.
+    fn depth_plane_views(
+        &self,
+        host: &Host,
+        key: usize,
+        count: u32,
+    ) -> Option<(ID3D12DescriptorHeap, u32, bool)> {
+        if count == 0 {
+            return None;
+        }
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = twins.get_mut(&key)?;
+        if let Some((heap, start)) = &entry.views {
+            return Some((heap.clone(), *start, false));
+        }
+        let mut pages = self.plane_views.lock().unwrap_or_else(|e| e.into_inner());
+        if pages.last().is_none_or(|page| page.capacity - page.used < count) {
+            #[cfg(test)]
+            let capacity = self.plane_page_limit.load(Ordering::Relaxed);
+            #[cfg(not(test))]
+            let capacity = PLANE_VIEWS;
+            let capacity = capacity.max(count);
+            // SAFETY: a standard shader-visible view heap with at least one free slot.
+            let heap = unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: capacity,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+            }.ok()?;
+            pages.push(PlaneViewPage { heap, used: 0, capacity });
+        }
+        let page = pages.last_mut()?;
+        let start = page.used;
+        page.used += count;
+        entry.views = Some((page.heap.clone(), start));
+        Some((page.heap.clone(), start, true))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_depth_plane_view_page_limit(&self, capacity: u32) {
+        assert_eq!(self.depth_plane_view_pages(), 0);
+        self.plane_page_limit.store(capacity, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn depth_plane_view_pages(&self) -> usize {
+        self.plane_views.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Records the pass that draws the twin of the depth plane of `depth`
     /// into the plane, if `twin` has one, with the moves to the states the
-    /// pass needs; the twin is left in the unordered access state. Only
-    /// for a list that records nothing of the title's afterwards
-    /// (`record_plane_pass`).
+    /// pass needs; the twin is left in the unordered access state. The next
+    /// shader binding restores the title state displaced by this draw.
     fn pass_plane(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &crate::resource::Twin,
-    ) {
+        reason: PlaneReason,
+    ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         const DEPTH_WRITE: u32 = 0x10;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        let Some(plane) = &twin.plane else { return };
+        let Some(plane) = &twin.plane else {
+            return true;
+        };
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
-        record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        let done = record_plane_pass(self, &depth.texture, &plane.texture, std::ptr::from_ref(twin) as usize, reason);
+        if done {
+            self.plane_changed_state.store(true, Ordering::Relaxed);
+        } else {
+            if !matches!(reason, PlaneReason::Close) {
+                crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
+            }
+            if PLANE_MISSED.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::warn!(?reason, "could not materialize a depth plane");
+            }
+        }
         self.settle(plane, UNORDERED_ACCESS);
+        done
     }
 
     /// Records the copy of a depth texture into its colour twin (`colour`)
@@ -6874,28 +6974,84 @@ impl HostList {
     /// (in a captured frame of the title no table names a shadow
     /// map for reading but the pass that fills the next one).
     fn twins_to_depth(&self) {
+        self.flush_twins(false);
+    }
+
+    /// A shader may read a depth texture using a computed heap index. Publish completed
+    /// plane writes before binding its state, including those unseen by table tracking.
+    pub(crate) fn before_shader(&self, may_index_heap: bool) -> bool {
+        if may_index_heap && self.has_pending_planes() {
+            self.flush_twins(true);
+        }
+        self.plane_changed_state.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn has_pending_planes(&self) -> bool {
+        self.pending_planes.load(Ordering::Relaxed) != 0
+    }
+
+    pub(crate) fn prepare_named_plane(&self, resource: crate::object::This) {
+        let Some(twin) = crate::resource::twin(resource) else {
+            return;
+        };
+        let key = std::sync::Arc::as_ptr(&twin) as usize;
+        let pending = self.twins.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&key).is_some_and(|u| u.behind[0] == Some(true) && u.twin.plane.is_some());
+        if pending {
+            self.twin_use(resource, false, false);
+        }
+    }
+
+    /// Leave an unsatisfied read outstanding for the next command.
+    fn retry_plane(&self, twin: &std::sync::Arc<crate::resource::Twin>) {
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(u) = twins.get_mut(&(std::sync::Arc::as_ptr(twin) as usize)) {
+            u.behind = [Some(true), Some(false)];
+        }
+        self.plane_read_failed.store(true, Ordering::Relaxed);
+    }
+
+    /// A native clear, copy or resolve can cover just part of the resource.
+    /// On allocation failure leave the prior write outstanding and skip the command.
+    pub(crate) fn depth_access(&self, resource: crate::object::This, write: bool) -> bool {
+        self.plane_read_failed.store(false, Ordering::Relaxed);
+        self.twin_use(resource, false, write);
+        !self.plane_read_failed()
+    }
+
+    pub(crate) fn plane_read_failed(&self) -> bool {
+        self.plane_read_failed.load(Ordering::Relaxed)
+    }
+
+    fn flush_twins(&self, planes_only: bool) {
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let written: Vec<_> = twins
             .values_mut()
-            .filter(|u| u.behind[0] == Some(true) || u.late)
+            .filter(|u| u.behind[0] == Some(true) && (!planes_only || u.twin.plane.is_some()))
             .map(|u| {
-                // Not copied again if the list copied since the last write
-                // and only the depth plane's pass is left.
-                let copy = u.behind[0] == Some(true);
                 u.behind[0] = Some(false);
-                u.late = false;
-                (u.depth.clone(), u.twin.clone(), copy)
+                (u.depth.clone(), u.twin.clone())
             })
             .collect();
         drop(twins);
-        for (depth, twin, copy) in &written {
-            if *copy {
-                self.twin_copy(depth, twin, false);
+        if !written.is_empty() {
+            self.flush_indirect();
+        }
+        for (depth, twin) in &written {
+            self.twin_copy(depth, twin, false);
+            if twin.plane.is_some() {
+                let reason = if planes_only { PlaneReason::Indexed } else { PlaneReason::Close };
+                if self.pass_plane(depth, twin, reason) {
+                    self.pending_planes.fetch_sub(1, Ordering::Relaxed);
+                } else if planes_only {
+                    self.retry_plane(twin);
+                } else {
+                    // A later list cannot reconstruct an unmaterialized plane from
+                    // the stencil-only copy emitted by the prelude.
+                    fail(format_args!("a depth plane could not be published before submission"));
+                }
             }
-            // Nothing of the title's is recorded after this: the pass may
-            // leave its own pipeline and target set.
-            self.pass_plane(depth, twin);
             self.settle(depth, SHADER_RESOURCE);
         }
     }
@@ -6928,13 +7084,30 @@ impl HostList {
         }
     }
 
+    /// Discard speculative UAV bindings from a command that was dropped.
+    pub(crate) fn start_twin_command(&self) {
+        self.plane_read_failed.store(false, Ordering::Relaxed);
+        if !self.speculative_uav.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        for u in self.twins.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
+            u.writing = false;
+        }
+    }
+
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
+        if !self.speculative_uav.swap(false, Ordering::Relaxed) {
+            return;
+        }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
-            u.behind[0] = Some(true);
+            if u.behind[0] != Some(true) && u.twin.plane.is_some() {
+                self.pending_planes.fetch_add(1, Ordering::Relaxed);
+            }
+            u.behind = [Some(true), Some(false)];
             self.changed_something();
         }
     }
@@ -9394,6 +9567,14 @@ impl Meter {
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         // Depth planes drawn from their twins.
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
+        static PLANE_TRACE: OnceLock<bool> = OnceLock::new();
+        if *PLANE_TRACE.get_or_init(|| crate::switch::on("VICTORY_DEPTH_PLANE_TRACE")) {
+            let [named, indexed, close] =
+                PLANE_WORK.each_ref().map(|items| items.each_ref().map(|n| n.load(Ordering::Relaxed)));
+            let missed = PLANE_MISSED.load(Ordering::Relaxed);
+            tracing::info!(?named, ?indexed, ?close, missed,
+                "depth plane conversions since start [count, source bytes]");
+        }
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
         #[cfg(feature = "diagnostics")]

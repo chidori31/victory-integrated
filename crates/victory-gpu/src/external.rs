@@ -29,12 +29,18 @@ pub(crate) fn host_texture(list: &HostList, resource: This, state: u32) -> Optio
 /// rules a compute shader's resource view has in the renderer.
 pub(crate) fn prepare_input(list: &HostList, resource: This) -> Option<()> {
     let texture = crate::resource::host_resource(resource)?;
-    let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
+    let aliased = if let Some(source) = crate::resource::alias_of(resource) {
+        if !list.depth_access(source, false) {
+            return None;
+        }
+        crate::texture::alias(list, resource, source)
+    } else {
+        false
+    };
     if !aliased && crate::texture::title_written(texture) {
         crate::texture::upload_from(list, resource, 0);
     }
-    list.twin_use(resource, false, false);
-    Some(())
+    list.depth_access(resource, false).then_some(())
 }
 
 /// The library wrote `resource` on the host: its contents are there, not in

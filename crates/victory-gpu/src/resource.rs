@@ -3540,6 +3540,16 @@ pub(crate) fn test_buffer(width: u64) -> This {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    mod g1_root_args {
+        include!("resource/g1_root_args.rs");
+    }
+
+    #[cfg(windows)]
+    mod g1_rollover {
+        include!("resource/g1_rollover.rs");
+    }
+
     use super::*;
     use crate::object::slot;
 
@@ -4419,29 +4429,123 @@ mod tests {
         }
     }
 
-    /// The depth plane of a depth-stencil texture is drawn from the plane's
-    /// twin when the list that wrote the twin closes: class numbers are put
-    /// into the twin of a texture in the console's 16-bit depth-stencil
-    /// format, and draws with the depth test "equal" at the depth the
-    /// title's lighting computes for a class (the number times the float
-    /// nearest 1/65535) then cover the texels of that class and no other.
+    #[cfg(windows)]
+    static DEPTH_PLANE_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(windows)]
+    static G1_DEBUG_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    #[cfg(windows)]
+    fn observe_g1_debug(host: &crate::host::Host, verify: bool) -> Option<impl Drop> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::core::Interface;
+        unsafe extern "system" fn on_message(
+            _: D3D12_MESSAGE_CATEGORY,
+            severity: D3D12_MESSAGE_SEVERITY,
+            id: D3D12_MESSAGE_ID,
+            description: windows::core::PCSTR,
+            _: *mut std::ffi::c_void,
+        ) {
+            if severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                G1_DEBUG_ERRORS.fetch_add(1, Relaxed);
+                // SAFETY: the debug layer provides a null-terminated message for this callback.
+                eprintln!("D3D12 error {}: {}", id.0, unsafe { description.display() });
+            }
+        }
+        struct DebugCapture(ID3D12InfoQueue1, u32);
+        impl Drop for DebugCapture {
+            fn drop(&mut self) {
+                // SAFETY: the cookie belongs to this queue.
+                let _ = unsafe { self.0.UnregisterMessageCallback(self.1) };
+            }
+        }
+        verify.then(|| unsafe {
+            host.device
+                .cast::<ID3D12DebugDevice>()
+                .expect("D3D12 debug device required");
+            let queue = host
+                .device
+                .cast::<ID3D12InfoQueue1>()
+                .expect("debug InfoQueue1 required");
+            queue.ClearStoredMessages();
+            G1_DEBUG_ERRORS.store(0, Relaxed);
+            let mut cookie = 0;
+            queue
+                .RegisterMessageCallback(
+                    Some(on_message),
+                    D3D12_MESSAGE_CALLBACK_FLAG_NONE,
+                    std::ptr::null_mut(),
+                    &mut cookie,
+                )
+                .unwrap();
+            let capture = DebugCapture(queue, cookie);
+            let luid = host.device.GetAdapterLuid();
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(luid).unwrap();
+            let desc = adapter.GetDesc1().unwrap();
+            let name = String::from_utf16_lossy(&desc.Description);
+            let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+            eprintln!(
+                "G1 adapter={} luid={:08x}:{:08x} software={} debug=active",
+                name.trim_end_matches('\0'),
+                luid.HighPart,
+                luid.LowPart,
+                software
+            );
+            assert_eq!(software, std::env::var_os("VICTORY_D3D12_WARP").is_some());
+            capture
+        })
+    }
+
+    /// A producer submitted on its own list makes its classes visible to lighting.
     #[cfg(windows)]
     #[test]
     fn a_depth_planes_twin_is_drawn_into_the_plane() {
+        check_depth_plane_uav_visibility(true, 118);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn depth_plane_uav_visibility_r16_d24() {
+        check_depth_plane_uav_visibility(true, 118);
+        check_depth_plane_uav_visibility(false, 118);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn depth_plane_uav_visibility_r32_d32() {
+        check_depth_plane_uav_visibility(true, 20);
+        check_depth_plane_uav_visibility(false, 20);
+    }
+
+    #[cfg(windows)]
+    fn check_depth_plane_uav_visibility(split: bool, format: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
         use windows::core::s;
+        // PLANES counts recorded passes across lists, including the split-control test.
+        let _guard = DEPTH_PLANE_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+        let verify = std::env::var_os("G1_VERIFY_DEBUG").is_some();
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            assert!(!verify, "G1 requires a live D3D12 device");
+            eprintln!("Skipping depth-plane fixture: no host GPU");
+            return;
         };
+        let _capture = observe_g1_debug(host, verify);
+        let steps = format == 118;
+        let dsv_format = if steps { 45 } else { 20 };
+        let passes_before = PLANES[0].load(Relaxed);
+        let copies_before = TWINS[2].load(Relaxed);
         let null = std::ptr::null();
         const DEPTH_WRITE: u32 = 0x10;
         let desc = ResourceDesc {
             flags: 6,
-            ..texture(4, 4, 118, 1)
+            ..texture(4, 4, format, 1)
         };
         let mut depth = null;
         assert_eq!(
@@ -4459,28 +4563,24 @@ mod tests {
         );
         let host_depth = host_resource(depth).unwrap();
         let Some(plane) = twin_plane_resource(depth) else {
-            return; // these twins are turned off
+            assert!(
+                !verify,
+                "G1 requires the depth-plane twin (format {format})"
+            );
+            eprintln!("Skipping depth-plane fixture: no twin for format {format}");
+            return;
         };
         // SAFETY: live resources.
         let (d, t) = unsafe { (host_depth.GetDesc(), plane.GetDesc()) };
-        // R24G8 typeless with depth, R16 typeless with unordered access.
-        assert_eq!((d.Format.0, d.Flags.0), (44, 2));
-        assert_eq!((t.Format.0, t.Flags.0), (53, 4));
+        // Validate both backing resources against the requested depth family.
+        assert_eq!((d.Format.0, d.Flags.0), (if steps { 44 } else { 19 }, 2));
+        assert_eq!((t.Format.0, t.Flags.0), (if steps { 53 } else { 39 }, 4));
 
-        // Four rows of four class numbers (16 bits each), 256 bytes apart
-        // as copies place them. 128 and 129 are the classes whose 24-bit
+        // Four rows of four class numbers. 128 and 129 are the classes whose 24-bit
         // depth lies nearest a half step.
         const CLASSES: [u16; 16] = [
             8, 65, 128, 129, 65, 8, 129, 128, 0, 255, 65, 64, 129, 130, 8, 65,
         ];
-        let mut pattern = vec![0u8; 1024];
-        for (i, class) in CLASSES.into_iter().enumerate() {
-            let at = i / 4 * 256 + i % 4 * 2;
-            pattern[at..at + 2].copy_from_slice(&class.to_le_bytes());
-        }
-        let (upload, data) = host.upload_buffer(1024).unwrap();
-        // SAFETY: the buffer's mapping, 1024 bytes.
-        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), data, 1024) };
         let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| {
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: kind,
@@ -4488,7 +4588,7 @@ mod tests {
             };
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: 1024,
+                Width: 5 * 1024,
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
@@ -4581,34 +4681,11 @@ mod tests {
                 },
             }
         };
-        let (written, source, dest, tested, drawn) = (
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        let (source, drawn) = (
             D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_DEPTH_WRITE,
             D3D12_RESOURCE_STATE_RENDER_TARGET,
         );
         let moved = crate::host::transition;
-
-        // The class numbers into the twin, where a shader would write them.
-        let fill = host.new_list().unwrap();
-        // SAFETY: an open list and live resources.
-        unsafe {
-            let l = &fill.list;
-            l.ResourceBarrier(&[moved(plane, written, dest)]);
-            l.CopyTextureRegion(&whole(plane), 0, 0, 0, &rows(&upload, rows_of(53)), None);
-            l.ResourceBarrier(&[moved(plane, dest, written)]);
-        }
-        fill.close();
-        host.execute(&[&fill]);
-
-        // A list in which a shader writes the twins: closing it draws the
-        // depth plane's twin into the plane.
-        let list = host.new_list().unwrap();
-        assert!(list.twin_use(depth, true, true));
-        list.twins_written();
-        list.close();
-        host.execute(&[&list]);
 
         // The draws: a triangle over the target at the depth of a class,
         // as the title's lighting places its rectangles.
@@ -4658,7 +4735,7 @@ float4 lit() : SV_Target { return 1.0; }
                 PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 NumRenderTargets: 1,
                 RTVFormats: formats,
-                DSVFormat: DXGI_FORMAT(45),
+                DSVFormat: DXGI_FORMAT(dsv_format),
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -4669,73 +4746,264 @@ float4 lit() : SV_Target { return 1.0; }
                 host.device.CreateGraphicsPipelineState(&desc).unwrap();
             (signature, pipeline)
         };
-        let state = host_copy(depth).unwrap().state.load(Relaxed);
-        let state = D3D12_RESOURCE_STATES(state as i32);
+        // Write an actual typed UAV with one thread per texel. A second dispatch
+        // rotates the pattern, so a stale first write has a different coverage mask.
+        const PRODUCER: &str = r#"
+cbuffer Classes : register(b0) { uint4 rows; };
+#ifdef FLOAT_PLANE
+RWTexture2D<float> plane : register(u0);
+#else
+RWTexture2D<uint> plane : register(u0);
+#endif
+[RootSignature("RootConstants(num32BitConstants=4,b0),DescriptorTable(UAV(u0))")]
+[numthreads(4,4,1)]
+void write_classes(uint3 p : SV_DispatchThreadID) {
+    uint number = (rows[p.y] >> (8 * p.x)) & 255;
+#ifdef FLOAT_PLANE
+    plane[p.xy] = float(number) * asfloat(0x37800080);
+#else
+    plane[p.xy] = number;
+#endif
+}
+"#;
+        let producer = format!(
+            "{}{PRODUCER}",
+            if steps { "" } else { "#define FLOAT_PLANE 1\n" }
+        );
+        let cs = crate::host::compile(&producer, s!("write_classes"), s!("cs_5_1")).unwrap();
+        // SAFETY: the bytecode and resources outlive all recorded commands.
+        let (compute_root, compute_pso, heap, gpu) = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &cs[..]).unwrap();
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: code(&cs),
+                    ..Default::default()
+                })
+                .unwrap();
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            host.device.CreateUnorderedAccessView(
+                plane,
+                None,
+                Some(&view),
+                heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+            let gpu = heap.GetGPUDescriptorHandleForHeapStart();
+            (root, pso, heap, gpu)
+        };
+        let produce = |list: &crate::host::HostList, shift: usize| {
+            let values: [u32; 4] = std::array::from_fn(|row| {
+                (0..4).fold(0, |packed, x| {
+                    packed | (u32::from(CLASSES[(row * 4 + x + shift) % 16]) << (8 * x))
+                })
+            });
+            let _ = list.twin_use(depth, true, true);
+            // SAFETY: pipeline and table match the shader and its R16_UINT UAV.
+            unsafe {
+                let l = &list.list;
+                l.SetDescriptorHeaps(&[Some(heap.clone())]);
+                l.SetComputeRootSignature(&compute_root);
+                l.SetPipelineState(&compute_pso);
+                l.SetComputeRoot32BitConstants(0, 4, values.as_ptr().cast(), 0);
+                l.SetComputeRootDescriptorTable(1, gpu);
+                l.Dispatch(1, 1, 1);
+            }
+            list.twins_written();
+        };
         let colour = host.rtv(Some(&target), None);
         let depth_view = host.dsv(
             host_depth,
             Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
-                Format: DXGI_FORMAT(45),
+                Format: DXGI_FORMAT(dsv_format),
                 ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
                 ..Default::default()
             }),
         );
-        let back = host.new_list().unwrap();
-        // SAFETY: an open list and live resources and views.
+        let clear_depth = |list: &crate::host::HostList| {
+            let _ = list.twin_use(depth, false, true);
+            crate::list::ensure_state(list, depth, DEPTH_WRITE);
+            // SAFETY: the view names the settled depth-stencil texture.
+            unsafe {
+                list.list
+                    .ClearDepthStencilView(depth_view, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None)
+            };
+        };
+        let probe = |list: &crate::host::HostList, slot: u64| {
+            let _ = list.twin_use(depth, false, false);
+            crate::list::ensure_state(list, depth, DEPTH_WRITE);
+            // SAFETY: an open list and live resources and views.
+            unsafe {
+                let l = &list.list;
+                l.ClearRenderTargetView(colour, &[0.0; 4], None);
+                l.SetGraphicsRootSignature(&signature);
+                l.SetPipelineState(&pipeline);
+                l.OMSetRenderTargets(1, Some(&colour), false, Some(&depth_view));
+                l.RSSetViewports(&[D3D12_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: 4.0,
+                    Height: 4.0,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                }]);
+                l.RSSetScissorRects(&[RECT {
+                    left: 0,
+                    top: 0,
+                    right: 4,
+                    bottom: 4,
+                }]);
+                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                // After the native clear, test its exact far depth.
+                let classes: &[u32] = if slot >= 3 { &[65535] } else { &[65, 129] };
+                for &class in classes {
+                    l.SetGraphicsRoot32BitConstant(0, class, 0);
+                    l.DrawInstanced(3, 1, 0, 0);
+                }
+                l.ResourceBarrier(&[moved(&target, drawn, source)]);
+                let mut footprint = rows_of(61);
+                footprint.Offset = slot * 1024;
+                l.CopyTextureRegion(&rows(&readback, footprint), 0, 0, 0, &whole(&target), None);
+                l.ResourceBarrier(&[moved(&target, source, drawn)]);
+            }
+        };
+        let mut list = host.new_list().unwrap();
+        let submit = |list: &mut crate::host::HostList| {
+            list.close();
+            host.execute(&[list]);
+            *list = host.new_list().unwrap();
+        };
+        clear_depth(&list);
+        submit(&mut list);
+        // Two ordered UAV writes before the first observer must publish only the latest.
+        let passes = PLANES[0].load(Relaxed);
+        produce(&list, 3);
+        let order_writes = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+            ..Default::default()
+        };
+        // SAFETY: this list's first dispatch just wrote the same plane UAV.
         unsafe {
-            let l = &back.list;
-            if state != tested {
-                l.ResourceBarrier(&[moved(host_depth, state, tested)]);
+            list.list
+                .ResourceBarrier(std::slice::from_ref(&order_writes))
+        };
+        for (slot, shift) in [0, 1].into_iter().enumerate() {
+            produce(&list, shift);
+            if slot == 0 {
+                assert_eq!(
+                    PLANES[0].load(Relaxed),
+                    passes,
+                    "UAV writes triggered an unobserved depth transfer"
+                );
             }
-            l.ClearRenderTargetView(colour, &[0.0; 4], None);
-            l.SetGraphicsRootSignature(&signature);
-            l.SetPipelineState(&pipeline);
-            l.OMSetRenderTargets(1, Some(&colour), false, Some(&depth_view));
-            l.RSSetViewports(&[D3D12_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: 4.0,
-                Height: 4.0,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            }]);
-            l.RSSetScissorRects(&[RECT {
-                left: 0,
-                top: 0,
-                right: 4,
-                bottom: 4,
-            }]);
-            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
-            // Classes 65 and 129 are drawn; the others are not.
-            for class in [65u32, 129] {
-                l.SetGraphicsRoot32BitConstant(0, class, 0);
-                l.DrawInstanced(3, 1, 0, 0);
+            if split {
+                submit(&mut list);
             }
-            l.ResourceBarrier(&[moved(&target, drawn, source)]);
-            let (to, from) = (rows(&readback, rows_of(61)), whole(&target));
-            l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            probe(&list, slot as u64);
         }
-        back.close();
-        host.execute(&[&back]);
+        let passes = PLANES[0].load(Relaxed);
+        let copies = TWINS[2].load(Relaxed);
+        probe(&list, 2);
+        assert_eq!(
+            PLANES[0].load(Relaxed),
+            passes,
+            "unchanged read redrew the depth plane"
+        );
+        if verify {
+            assert_eq!(
+                TWINS[2].load(Relaxed),
+                copies,
+                "unchanged read recopied the stencil plane"
+            );
+        }
+        produce(&list, 0);
+        if split {
+            submit(&mut list);
+        }
+        clear_depth(&list);
+        probe(&list, 3);
+        submit(&mut list);
+        probe(&list, 4);
+        list.close();
+        host.execute(&[&list]);
+
+        if verify {
+            unsafe { host.device.GetDeviceRemovedReason() }.expect("device removed");
+            eprintln!(
+                "G1 format={format} split={split} depth_passes={} stencil_copies={} unchanged_read_extra_passes=0 debug_errors={}",
+                PLANES[0].load(Relaxed) - passes_before,
+                TWINS[2].load(Relaxed) - copies_before,
+                G1_DEBUG_ERRORS.load(Relaxed)
+            );
+            assert_eq!(G1_DEBUG_ERRORS.load(Relaxed), 0, "D3D12 debug error or corruption");
+        }
         let mut mapped = std::ptr::null_mut();
-        // SAFETY: the copy finished (execute waits); the buffer is 1024 bytes.
+        // SAFETY: execute waited for all five 4x4 readbacks; each occupies 1024 bytes.
         let read = unsafe {
             readback
                 .Map(
                     0,
                     Some(&D3D12_RANGE {
                         Begin: 0,
-                        End: 1024,
+                        End: 5 * 1024,
                     }),
                     Some(&mut mapped),
                 )
                 .unwrap();
-            std::slice::from_raw_parts(mapped.cast::<u8>(), 1024)
+            std::slice::from_raw_parts(mapped.cast::<u8>(), 5 * 1024)
         };
-        for (i, class) in CLASSES.into_iter().enumerate() {
-            let covered = read[i / 4 * 256 + i % 4] != 0;
-            let drawn = matches!(class, 65 | 129);
-            assert_eq!(covered, drawn, "texel {i}, class {class}");
+        let observed: [[u8; 16]; 5] = std::array::from_fn(|slot| {
+            std::array::from_fn(|i| read[slot * 1024 + i / 4 * 256 + i % 4])
+        });
+        // SAFETY: the mapping was read only and is no longer borrowed.
+        unsafe { readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+        let expected: [[u8; 16]; 5] = [Some(0), Some(1), Some(1), None, None].map(|shift| {
+            std::array::from_fn(|i| {
+                if shift.is_none_or(|s: usize| matches!(CLASSES[(i + s) % 16], 65 | 129)) {
+                    255
+                } else {
+                    0
+                }
+            })
+        });
+        if verify {
+            let mask = |bytes: [u8; 16]| {
+                bytes
+                    .iter()
+                    .enumerate()
+                    .fold(0u16, |bits, (i, &v)| bits | (u16::from(v != 0) << i))
+            };
+            for slot in 0..5 {
+                eprintln!(
+                    "G1 format={format} split={split} probe={slot} coverage={:04x} expected={:04x}",
+                    mask(observed[slot]),
+                    mask(expected[slot])
+                );
+            }
+        }
+        for slot in 0..5 {
+            assert_eq!(
+                observed[slot], expected[slot],
+                "format={format}, split={split}, probe={slot}"
+            );
         }
     }
 
