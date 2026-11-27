@@ -1,118 +1,105 @@
 # VIctory Integrated
 
-**Compatibility fixes, GPU correctness tests, and performance research for Xbox Series software on NVIDIA hardware.**
+**GPU correctness fixes and measured performance engineering for Xbox Series software on NVIDIA hardware.**
 
-This project develops and validates a focused integration of the VIctory compatibility layer on a Ryzen 5 8400F and an RTX 5060 Ti with 8 GB of VRAM. The engineering target is a correctly rendered, responsive game at 30 application-rendered frames per second, with frame generation disabled.
+VIctory Integrated develops a focused integration of the VIctory compatibility layer on a Ryzen 5 8400F, an RTX 5060 Ti with 8 GB of VRAM, and 32 GB of system memory. The target is a correctly rendered game at 30 application-rendered FPS with frame generation disabled.
 
-The current working base is [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) at [d12eb1b](https://github.com/trustno1-coder/VIctory-NVIDIA/commit/d12eb1b23da4cad2f551a3dd49e82a87e564122a). The underlying runtime and much of its NVIDIA support come from upstream projects. This repository's contribution is documented separately: targeted fixes, independent GPU reproducers, integration decisions, and measurements on the local test machine.
+The working base is [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA), pinned to [d12eb1b23da4cad2f551a3dd49e82a87e564122a](https://github.com/trustno1-coder/VIctory-NVIDIA/commit/d12eb1b23da4cad2f551a3dd49e82a87e564122a). Foundational runtime work and inherited NVIDIA fixes remain attributed to their authors. This project's work is identified by specific patches, reproducible failures, GPU readbacks, and recorded integration decisions.
 
-## Current milestone
+## Current status
 
-**The pinned NVIDIA build has reached controllable prison, bank, and boat sequences on the 8 GB test GPU.** The repeated run used the cache accumulated during the first run. The player reported approximately 20 FPS during the boat mission; one saved overlay observation showed 20.8 FPS and 48.1 ms per frame.
+**Playable progression through prison, bank, and boat sequences has been reported on the pinned NVIDIA build.** A new local G1 candidate corrects a reproducible same-command-list depth-visibility defect, passes its targeted GPU matrix, and has completed one controllable boat run without newly observed visual defects.
 
-These are gameplay observations and runtime-counter readings. They are not a verified 30 FPS benchmark. Bank scenes still show substantial slowdowns, and dark surfaces and other visual artifacts remain under investigation. The measured configuration includes the donor's ambient-light approximation and its existing policy for excluded ray-tracing and water-lighting passes.
+The goal of sustained 30 FPS is still open. The new boat capture for G1 recorded 431 display intervals over 24.752 seconds, or 17.41 registered intervals per second. This was one run, not a demonstrated performance improvement caused by G1. Long frame intervals and incomplete capture reconciliation remain part of the investigation.
 
-Snapshot: **27 November 2026**. See [benchmark evidence and measurement rules](docs/BENCHMARKS.md).
+**Snapshot: 28 November 2026.** The results include the recorded Windows captures and the I4 qualification.
 
-| Area | Current evidence | Limit |
-| --- | --- | --- |
-| Gameplay progression | Prison, bank, and boat sequences reached with player control | Whole-game compatibility is unverified |
-| Boat performance | Player observation around 20 FPS; overlay snapshot at 20.8 FPS | A separate 25 s recording contains 333 display marks at 13.46 marks/s, p50 69.89 ms, p95 109.99 ms, and p99 162.29 ms. Capture completeness is unverified. |
-| Bank performance | Overlay readings include 18.6, 11.0, and 3.5 FPS in different views | Different views and times are not a controlled A/B comparison |
-| NVIDIA shader thread numbering | A local 32×2-group GPU test recorded 64/64 written elements with the donor correction, versus 32/64 with the old path | This test does not establish every output value or all group shapes |
-| Same-list depth visibility | A separate G1 candidate corrects a reproducible stale-depth failure on RTX and WARP | The I3 candidate remains separate. A d12 port passed targeted synthetic tests and awaits gameplay validation. |
-| 30 rendered FPS | Engineering target | Not achieved as a sustained, validated result |
+## Original engineering: depth visibility — G1
 
-## Engineering work
+The d12 control deferred publication from a written UAV depth twin until the command list closed. A draw that consumed depth earlier in the same list observed stale values. The reproducer separated this from a general rendering failure: splitting the work into lists with an explicit wait produced the expected pixel masks.
 
-### Depth visibility within a command list — G1
+The local G1 port publishes the modified plane before dependent use, restores the graphics bindings changed by the internal pass, and retains immutable descriptor pages with the HostList. Its verification covers three contracts:
 
-The I3 control allowed a depth texture to remain stale after its UAV twin had been written. A dependent draw in the same command list produced the wrong pixel mask. Splitting the work into separate lists with a wait produced the expected result, isolating a visibility problem.
-
-The G1 candidate publishes the written depth plane before the dependent use and restores affected graphics state. Its local test records report the expected masks for both depth-format families on RTX and WARP, with ordinary debug-layer checks and a separate GPU-based-validation configuration. The reported full workspace result is **597 passed, 0 failed, 16 ignored** for that candidate.
-
-This is a correctness result. Its gameplay comparison did not establish an FPS gain or resolve all lighting artifacts. The existing GPU-based-validation run disabled resource-state tracking; a small validation run with full state tracking, root-argument restoration coverage, and descriptor-lifetime stress are required before adapting it to the new base.
-
-### NVIDIA structured-view record count
-
-A separate donor adaptation addresses an observed mismatch between bytes and structured elements: an I3 test at stride 16 reported 48 records where 12 were expected. The corrected dispatch returned 12 on RTX and WARP. The candidate remains separately identified; its availability does not mean that it is necessary on, or already integrated into, d12eb1b.
-
-### Independent diagnostics and experiments
-
-The project has recorded a mesh-PSO wait on the critical path of a multi-second I3 frame, traced color before and after scaling, and compared GPU readbacks with independent expected results. Experiments are kept when they are useful, including negative results: a texture-layout buffer-reuse prototype was rejected after regressions on other workloads. A readback experiment remains separate because synthetic improvements have not established a gameplay benefit.
-
-The separate W1 experiment preserved identical texture-queue ordering and lowered synthetic runtime in saturated retry batches. Gameplay impact remains unmeasured. The bounded proposal and its acceptance criteria are in [Original work](docs/ORIGINAL_WORK.md).
-
-## Working base and preserved controls
-
-| Revision | Role | Integration status |
-| --- | --- | --- |
-| d12eb1b23da4cad2f551a3dd49e82a87e564122a | Pinned VIctory-NVIDIA working base | Source of the observed prison/bank/boat run |
-| d80ff395d496facc8f84c2199b0910252822cf3f | I3 historical control | Preserved for targeted regression comparisons |
-| ba9df4ad1320305f6d8bfecd6fa72ef450fc8fc0 | G1 depth-visibility candidate | Separate branch; parent is I3 |
-| 40150eb732614b92f5264829c961a1b6b5524b70 | Structured-view record-count candidate | Separate branch; parent is I3 |
-| e765c7a | N3 offline wave32 diagnostics | Diagnostic work, not a gameplay-qualified integration |
-
-N3 is archived locally as e765c7a1daf10265376cc0c7034dce11d4a3bee3. Complete identities, attribution, and verification boundaries are recorded in [Provenance](docs/PROVENANCE.md).
-
-## Test machine and observed launch profile
-
-| Component | Recorded configuration |
+| Contract | Reproducer and recorded result |
 | --- | --- |
-| CPU | AMD Ryzen 5 8400F |
-| GPU | NVIDIA GeForce RTX 5060 Ti, 8 GB |
-| System memory | 32 GB |
-| Operating system | Windows 11 |
-| Driver | NVIDIA 621.40; Windows driver version 32.0.16.2140 |
-| D3D12 runtime for the observed NVIDIA run | System runtime 10.0.26100.10068 |
-| Guest profile | Series S |
-| Frame cap | 30 |
-| Upscaling | Native game upscaler; DLSS disabled |
-| Frame generation | Disabled, including the additional generation multiplier |
-| Lighting profile | Donor ambient approximation: 0.8 / air 1.5 / specular 1 |
-| Water-lighting policy | Donor policy retained; excluded passes remain excluded |
+| Same-list visibility | Two depth-format families fail on d12 and match all five expected masks after the port. Repeated reads add no conversion; a newer native clear survives. |
+| Graphics-state restoration | A subsequent shader, without guest rebinding, reads root constants, CBV, SRV and a dynamic sampler. Result mask 15 confirms all four inputs. The test distinguishes the original RTV from a replacement. |
+| Descriptor lifetime | Five distinct depth twins use three descriptor pages at a test capacity of two entries per page before first submission. All five pixel checks pass. |
 
-The source-built d12eb1b executable used in the recorded run has SHA-256:
+There are **four unique targeted tests**, each run on RTX and WARP with the debug layer and separately with full GBV FLAGS_NONE: **16 successful test invocations across four configurations**. These synthetic runs used app-local Agility SDK 619. The gameplay smoke used the system D3D12 runtime.
+
+G1 commit:
 
 ~~~text
-BD7CBA9F371E212DF8477DE0696242A076B4B6EDBAD123679E14E6C995CE1FD2
+1b0d5657fb5792c8b8cccfa4202a9aee48cb2cea
 ~~~
 
-A modified integration must receive its own source commit, executable hash, effective-settings manifest, and test record. This hash must never be reused as the identity of a new build.
+Recorded G1 executable SHA-256:
 
-## Build and reproduce
+~~~text
+D0C8B7F0BEBB7F03C80D674C169A89FC7F76E6914A532AA8D47FC33839C0A35D
+~~~
 
-The pinned source declares Rust **1.98.1** and the **x86_64-pc-windows-msvc** target. The recorded Windows build used MSVC x64 and Windows SDK 10.0.26100.0. From the source checkout:
+**Integration status:** G1 accepted in experimental I4 at 1b0d5657. The d12 control stays pinned. The list-owned descriptor pages retire through the existing Detached/Flight completion path.
+
+## Original experiment: texture-queue ordering — W1
+
+Source inspection found avoidable sorting when retry entries already fill the entire output budget of Due::ordered. W1 preserves the existing retry sort and ordering metadata, skips sorting unused fresh entries, and materializes only the selected output prefix.
+
+The implementation passed 128 complete order/metadata comparisons and its targeted Rust test. A saturated synthetic case improved from a median of 558.1 to 276.6 microseconds per call. However, the fast path activated **zero times in 1,224 recorded gameplay calls**. Four microbenchmark shapes taken from observed queue sizes showed no meaningful median improvement.
+
+**Decision: REJECTED_FOR_MEASURED_BOAT_WORKLOAD. W1 is retained as a separate experiment.** Its slower gameplay B capture does not establish a patch-induced regression. The decisive result is that the proposed optimization mechanism was inactive. Its frequency in other scenes remains unknown.
+
+## Recorded boat measurements
+
+These rates are calculated from intervals between registered Application displays, not from the reciprocal of median frametime. The runs are descriptive and do not establish causal A/B gains. Full details and capture limitations are in [Benchmarks](docs/BENCHMARKS.md).
+
+| Run | Intervals / span | Registered interval rate | Mean interval | p50 / p95 / p99 |
+| --- | --- | ---: | ---: | --- |
+| d12 control | 363 / 24.537 s | 14.79/s | 67.60 ms | 60.18 / 105.05 / 140.76 ms |
+| W1-A v2 | 305 / 24.352 s | 12.52/s | 79.84 ms | 69.98 / 130.03 / 395.62 ms |
+| W1-B v2 | 285 / 24.662 s | 11.56/s | 86.53 ms | 75.12 / 134.99 / 482.40 ms |
+| G1 candidate | 431 / 24.752 s | 17.41/s | 57.43 ms | 50.05 / 65.05 / 186.94 ms |
+
+The operator confirmed comparable boat segments and no new visible lighting, water, or object defects on G1. One run per variant and uncalibrated diagnostic/cache effects prevent attributing the differences to the patch. G1 has the highest recorded rate and lowest p50/p95 here, while its p99 exceeds the control's.
+
+## Validation status
+
+| Check | Recorded status |
+| --- | --- |
+| Release build and asset policy | PASS |
+| G1 targeted RTX/WARP debug-layer and full-GBV matrix | PASS, four tests in each configuration |
+| G1 controllable boat smoke | One completed measurement window; no newly observed visual regression |
+| Workspace | Two known baseline failures. The interrupted shader package was finished separately with 152 passes and one ignored |
+| Two indirect-test failures | Reproduced with the same values on clean d12 |
+| Strict Clippy | FAIL; the targeted release comparison reports the same 26 errors on d12 and I4 |
+| Repeated performance comparison, bank in this cycle | NOT_RUN |
+
+The two baseline test failures are host_list_budget_starts_empty_at_each_submission and warp_batch_charges_every_execution. The full workspace is not green. A diagnostic occurring on an unchanged line is not, by itself, proof that its cause predates a patch; compare like-for-like baseline results before classifying it.
+
+## Next investigation: submission and copy-back — W2
+
+The new trace contains submission waits and relay-side memory merge work. It has not yet established the exact dependency that delays the next submission.
+
+A bounded source-level candidate exists: Batch already collects the submission's refresh spans, but the retry path in settle_stale rebuilds that structural plan. W2 would reuse the plan while keeping fresh write-watch queries, current pending-writer checks, merge behavior, ordering and fallback intact. It is **NOT_IMPLEMENTED / NOT_RUN**. Profile the relevant retry path before implementing it; stop if it is inactive or immaterial. See [Next memory experiment](docs/NEXT_MEMORY_EXPERIMENT.md).
+
+## Reproduction profile
+
+Recorded configuration: Windows 11; NVIDIA 621.40 / 32.0.16.2140; system D3D12 10.0.26100.10068; Series S; cap 30; native upscale; DLSS, FG and FG X disabled. Ambient approximation remains 0.8 / air 1.5 / specular 1, with the donor WATER_LIGHT policy unchanged. VICTORY_GPU_TIMING and global wave-wide are unset. Performance captures have the debug layer and GBV disabled.
+
+The source pins Rust 1.98.1 and x86_64-pc-windows-msvc. Recorded builds used MSVC x64 and Windows SDK 10.0.26100.0:
 
 ~~~powershell
 rustup show
 cargo build --release --locked -p victory
 ~~~
 
-The observed executable was built with CARGO_PROFILE_RELEASE_DEBUG=0. A profiling build with symbols is a different artifact and must retain matching PDBs and a separate manifest.
+The source-only export excludes the BCPack table while its redistribution basis remains unresolved. A complete clean-clone build therefore requires a permitted local copy of that input. This limitation is documented rather than replaced with a dummy file. Preserve the upstream build documentation and local-input checks.
 
-Retain the pinned upstream build instructions when importing this README. Some binary inputs and optional SDK components require their own provenance and local setup. A source-only export that omits an unresolved input must document that dependency and report its clean-clone build status explicitly. This source export excludes the upstream BCPack table. A fresh clone requires an authorized local table to build the full application. See [Local build inputs](docs/LOCAL_INPUTS.md).
+## Attribution and project records
 
-Game files, extracted shaders, pipeline libraries, saves, raw GPU captures, and credentials are not part of the repository. Reproduction uses locally supplied inputs. CPU tests and synthetic GPU fixtures should be runnable independently of game assets wherever the existing project permits it.
+The foundational project is [Marvisak/VIctory](https://github.com/Marvisak/VIctory); the immediate base is VIctory-NVIDIA, retaining its foxhound and other contributor credits. Preserve the upstream LICENSE, copyright notices, and donor attribution. The workspace declares GPL-3.0-or-later for its code; separately supplied components retain their own terms.
 
-## Validation and performance policy
+This private source-export descends from audited checkpoint cb35d3e82a7ceb115c8e21cbefe03d490463a7c9 and includes the attributed G1 source diff. Its Git SHA identifies the export history. The local I4 artifact is keyed to the port commit above.
 
-- A compatibility change starts with a specific failure and an independent expected result. Shader validation and successful PSO creation are intermediate checks; GPU execution and readback establish additional facts.
-- Hardware tests record the actual adapter, runtime, validation flags, and any skipped path. WARP coverage is listed separately from NVIDIA coverage.
-- Performance runs use the same scene, settings, cache policy, and measurement window. Diagnostic captures and clean timing runs have separate roles.
-- Required draws, dispatches, and memory-ordering semantics are preserved. A faster counter obtained by omitting work is not an accepted optimization.
-- Results belong to an exact candidate. A green suite on I3 or G1 does not qualify the current NVIDIA integration.
-- AI assistance is part of the workflow. The contributor remains responsible for code review, attribution, verification, and accurate reporting.
-
-## Next milestones
-
-1. Establish a reliable capture of the boat route and the slow bank views on the pinned NVIDIA base.
-2. Measure and, if material, remove redundant texture-queue sorting and prefix materialization while preserving service order.
-3. Adapt G1 only after reproducing the stale-depth failure on the new base and checking graphics-state restoration and descriptor lifetime.
-4. Use a measured critical path to choose the next optimization: PSO preparation, CPU submission, texture scheduling, memory traffic, or GPU work.
-
-## Attribution and license
-
-The foundational project is [Marvisak/VIctory](https://github.com/Marvisak/VIctory). The current working snapshot comes from [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA), which retains contributions and knowledge from other VIctory forks, including foxhound. Their contributions and upstream notices must remain credited.
-
-The pinned workspace declares **GPL-3.0-or-later** for its code. Preserve the upstream LICENSE and applicable notices; separately supplied third-party components retain their own terms. This repository does not claim ownership of the game or proprietary SDK content. See [Provenance](docs/PROVENANCE.md) for the distinction between inherited work, donor adaptations, and local engineering.
+Game files, extracted shaders, pipeline caches, saves, raw captures and credentials remain outside the source repository. AI-assisted changes are reviewed and validated as engineering contributions; inherited work is credited separately. [Provenance](docs/PROVENANCE.md) records branch identities and evidence boundaries.

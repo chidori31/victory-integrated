@@ -23,7 +23,7 @@ The report describes `cargo build --release --locked -p victory`, Rust 1.98.1, M
 | Identifier | Recorded role | Treatment on the new base |
 | --- | --- | --- |
 | `d80ff395d496facc8f84c2199b0910252822cf3f` — I3 | Historical integration and comparison build | Preserve as a control; do not merge its whole tree into d12. |
-| `ba9df4ad1320305f6d8bfecd6fa72ef450fc8fc0` — G1 | Independent integration-side depth-publication fix and synthetic reproducer, parent I3 | Ported in local candidate `1b0d5657fb5792c8b8cccfa4202a9aee48cb2cea`. The baseline export stays at d12. |
+| `ba9df4ad1320305f6d8bfecd6fa72ef450fc8fc0` — G1 | Independent integration-side depth-publication fix and synthetic reproducer, parent I3 | Ported in local candidate `1b0d5657fb5792c8b8cccfa4202a9aee48cb2cea`. The private source-export includes the attributed G1 diff for experimental I4. |
 | `40150eb732614b92f5264829c961a1b6b5524b70` | NVIDIA record-count adaptation; parent I3 | Credit donor work and the adaptation separately; not an independent invention. |
 | `e765c7a1daf10265376cc0c7034dce11d4a3bee3` — N3 | Diagnostic work | Preserve separately; do not describe it as an integrated performance fix. |
 
