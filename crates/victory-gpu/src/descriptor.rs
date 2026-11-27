@@ -1575,6 +1575,51 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+// Keep padding out of the descriptor key and avoid reading it at the ABI boundary.
+// Ported from NVIDIA PR #58 (regiumlepidi).
+fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
+    if desc.is_null() {
+        return None;
+    }
+    let src = desc.cast::<u32>();
+    let mut result = [0; 14];
+    // SAFETY: the caller supplies a possibly unaligned resource description.
+    // Word 0 and words 2 through 12 contain all its fields.
+    unsafe {
+        result[0] = src.read_unaligned();
+        result[2..13].copy_from_slice(&src.add(2).cast::<[u32; 11]>().read_unaligned());
+    }
+    Some(result)
+}
+
+fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16]> {
+    if desc.is_null() {
+        return None;
+    }
+    // Words used by each native SRV/UAV union variant, indexed by dimension.
+    const SRV: [usize; 12] = [0, 5, 3, 5, 4, 6, 0, 2, 3, 3, 5, 2];
+    const UAV: [usize; 9] = [0, 7, 1, 3, 2, 4, 0, 2, 3];
+    let src = desc.cast::<u32>();
+    // SAFETY: the dimension is part of every valid description.
+    let dimension = unsafe { src.add(1).read_unaligned() } as usize;
+    let (header, start, used) = if unordered {
+        (2, 2, UAV.get(dimension))
+    } else {
+        (3, 4, SRV.get(dimension))
+    };
+    let Some(&used) = used.filter(|_| dimension != 0) else {
+        return words(desc);
+    };
+
+    let mut result = [0; 16];
+    let fields = (0..header).chain(start..start + used).chain(10..16);
+    for word in fields {
+        // SAFETY: only words belonging to the active description and console tail.
+        result[word] = unsafe { src.add(word).read_unaligned() };
+    }
+    Some(result)
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -1584,7 +1629,7 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, false)) {
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1595,7 +1640,7 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, true)) {
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1988,7 +2033,9 @@ mod tests {
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        resource[1] = 0;
+        resource[13] = 0;
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
@@ -2027,6 +2074,57 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    #[test]
+    fn placed_padding_does_not_grow_the_shape_table() {
+        let mut slot = [0u64; 4];
+        let at = slot.as_mut_ptr() as u64;
+        let resource = [1, 0, 0, 0, 0x12340, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
+        let desc = [0, 1, 0x1688, 0, 16, 0, 64, 16, 0, 0, 0x2000, 0x6, 0, 0, 0, 0];
+        create_placed_srv(std::ptr::null(), &resource, &desc, at);
+        let first = slot;
+        let mut identities = std::collections::HashSet::new();
+        for n in 1..=256 {
+            let mut noisy_resource = resource;
+            let mut noisy_desc = desc;
+            (noisy_resource[1], noisy_resource[13]) = (n, !n);
+            (noisy_desc[3], noisy_desc[9]) = (n, !n);
+            create_placed_srv(std::ptr::null(), &noisy_resource, &noisy_desc, at);
+            identities.insert(slot);
+        }
+        assert_eq!(identities, [first].into_iter().collect());
+        for word in [0, 4, 6, 7, 10, 11, 12] {
+            let mut changed = desc;
+            changed[word] ^= 1;
+            create_placed_srv(std::ptr::null(), &resource, &changed, at);
+            assert_ne!(slot, first, "view word {word}");
+        }
+        for (unordered, dimension, used_word, tail) in [
+            (false, 4, 6, 8), // SRV Texture2D plane, followed by MinLODClamp
+            (false, 4, 4, 9), // SRV Texture2D most-detailed mip
+            (true, 4, 3, 4),  // UAV Texture2D plane
+            (true, 1, 5, 9),  // UAV Buffer structure stride
+        ] {
+            let create = if unordered { create_placed_uav } else { create_placed_srv };
+            let mut typed = desc;
+            typed[1] = dimension;
+            create(std::ptr::null(), &resource, &typed, at);
+            let reference = slot;
+            typed[tail] ^= 1;
+            create(std::ptr::null(), &resource, &typed, at);
+            assert_eq!(slot, reference, "padding for dimension {dimension}");
+            typed[used_word] ^= 1;
+            create(std::ptr::null(), &resource, &typed, at);
+            assert_ne!(slot, reference, "field for dimension {dimension}");
+        }
+        let mut unknown = desc;
+        unknown[1] = 0x7fff;
+        create_placed_srv(std::ptr::null(), &resource, &unknown, at);
+        let first_unknown = slot;
+        unknown[9] = 1;
+        create_placed_srv(std::ptr::null(), &resource, &unknown, at);
+        assert_ne!(slot, first_unknown);
     }
 
     /// A released resource's views go stale; the same view of a new
