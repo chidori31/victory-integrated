@@ -20,7 +20,7 @@ Snapshot: **27 November 2026**. See [benchmark evidence and measurement rules](d
 | Boat performance | Player observation around 20 FPS; overlay snapshot at 20.8 FPS | A separate 25 s recording contains 333 display marks at 13.46 marks/s, p50 69.89 ms, p95 109.99 ms, and p99 162.29 ms. Capture completeness is unverified. |
 | Bank performance | Overlay readings include 18.6, 11.0, and 3.5 FPS in different views | Different views and times are not a controlled A/B comparison |
 | NVIDIA shader thread numbering | A local 32×2-group GPU test recorded 64/64 written elements with the donor correction, versus 32/64 with the old path | This test does not establish every output value or all group shapes |
-| Same-list depth visibility | A separate G1 candidate corrects a reproducible stale-depth failure on RTX and WARP | G1 is based on I3 and has not yet been qualified on the new NVIDIA base |
+| Same-list depth visibility | A separate G1 candidate corrects a reproducible stale-depth failure on RTX and WARP | The I3 candidate remains separate. A d12 port passed targeted synthetic tests and awaits gameplay validation. |
 | 30 rendered FPS | Engineering target | Not achieved as a sustained, validated result |
 
 ## Engineering work
@@ -41,7 +41,7 @@ A separate donor adaptation addresses an observed mismatch between bytes and str
 
 The project has recorded a mesh-PSO wait on the critical path of a multi-second I3 frame, traced color before and after scaling, and compared GPU readbacks with independent expected results. Experiments are kept when they are useful, including negative results: a texture-layout buffer-reuse prototype was rejected after regressions on other workloads. A readback experiment remains separate because synthetic improvements have not established a gameplay benefit.
 
-The next original performance experiment targets unnecessary work in texture-queue ordering. It is a **source-confirmed opportunity, not an implemented or measured speedup**. The bounded proposal and its acceptance criteria are in [Original work](docs/ORIGINAL_WORK.md).
+The separate W1 experiment preserved identical texture-queue ordering and lowered synthetic runtime in saturated retry batches. Gameplay impact remains unmeasured. The bounded proposal and its acceptance criteria are in [Original work](docs/ORIGINAL_WORK.md).
 
 ## Working base and preserved controls
 

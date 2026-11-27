@@ -43,3 +43,11 @@ Keep correctness validation, including GPU-based validation (GBV), separate from
 ## Attribution rules
 
 Report actual active work on the frame's critical path. Separate CPU execution from waits and GPU execution from queue delay. Overlapping CPU/GPU work, parallel queues, and nested regions cannot be added as independent frame costs. A slow snapshot motivates investigation; only a valid, aligned trace can connect a delay to the work that determines completion. No optimization claim is accepted solely because a counter increased in a different window.
+
+## NVIDIA integration cycle
+
+A second boat capture used the exact pinned executable and a copied save and cache. Its live PresentMon CSV contains 364 Application display marks from one swapchain. The 363 intervals span 24.537 s, yielding 14.79 recorded display intervals per second. Median, p95 and p99 are 60.18, 105.05 and 140.76 ms. The recorder saw no focus change. WPR saved an ETL for the same interval. Independent offline decoding covered only part of the window, so the full series remains subject to that limitation. The bank angles were not recorded in this cycle. The diagnostic trace identifies submission and relay work but leaves their exact contribution on the critical path open.
+
+W1 is an isolated texture-queue ordering candidate. The equivalence oracle passed 128 comparisons, and a focused release test passed. The synthetic case with max=4096, again=4096 and fresh=12288 measured median 558.1 → 276.6 microseconds. The game remained open outside a capture. The in-game frequency and A/B change are unmeasured.
+
+The G1 port is an isolated correctness candidate based on d12eb1b. The original same-list failure reproduced on RTX 5060 Ti and WARP. The port passed four synthetic tests in each adapter/validation combination, including full GPU-based state tracking. These cover both format families, restoration of four root arguments with RTV identity, and immutable depth SRV descriptors through rollover. Applicability to real gameplay remains to be measured. Neither experimental source change is part of the baseline tree exported here.

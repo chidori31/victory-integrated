@@ -27,7 +27,7 @@ The report describes `cargo build --release --locked -p victory`, Rust 1.98.1, M
 | `40150eb732614b92f5264829c961a1b6b5524b70` | NVIDIA record-count adaptation; parent I3 | Credit donor work and the adaptation separately; not an independent invention. |
 | `e765c7a1daf10265376cc0c7034dce11d4a3bee3` — N3 | Diagnostic work | Preserve separately; do not describe it as an integrated performance fix. |
 
-The full I3, G1, and record-count identifiers come from the supplied handoff. Their original repository objects and parent relationships require local verification before publication. N3 remains an abbreviated identifier: resolve it to an unambiguous full commit ID. No public commit URLs are asserted for these local revisions. Inspect each actual diff, author record, dependency, and test attachment before importing it. Use verified source URLs and `Ported-from` attribution for adapted commits; preserve author identity and distinguish the porting author from the original author.
+The I3, G1, record-count and N3 identities were verified against local Git objects. The separate I3-based G1 and record-count candidates have I3 as their parent. No public commit URLs are asserted for these local revisions. Inspect each actual diff, author record, dependency, and test attachment before importing it. Use verified source URLs and `Ported-from` attribution for adapted commits; preserve author identity and distinguish the porting author from the original author.
 
 D1's contiguous descriptor-run handling already exists in the donor. Guarded descriptor tracing and [PR #30's thread-ticket work](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/30) are donor contributions, not new integration claims.
 
