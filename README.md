@@ -103,3 +103,9 @@ The foundational project is [Marvisak/VIctory](https://github.com/Marvisak/VIcto
 This private source-export descends from audited checkpoint cb35d3e82a7ceb115c8e21cbefe03d490463a7c9 and includes the attributed G1 source diff. Its Git SHA identifies the export history. The local I4 artifact is keyed to the port commit above.
 
 Game files, extracted shaders, pipeline caches, saves, raw captures and credentials remain outside the source repository. AI-assisted changes are reviewed and validated as engineering contributions; inherited work is credited separately. [Provenance](docs/PROVENANCE.md) records branch identities and evidence boundaries.
+
+## I5 · placed descriptor normalization
+
+I5 adds D2 on experimental I4. Local commit 102efcdc4b3867feb0ccffac87203892a551fcea. D2 reduces duplicate placed descriptor keys caused by padding, preserving initialized fields and conservative handling of unknown dimensions. On RTX 5060 Ti and WARP, an independent shader read/write test passed with the debug layer and with full GPU-based validation. Rewriting the guest descriptors and reusing the old guest addresses preserved the three expected readback values. The integrated placed test group passed 10 tests. Sustained gameplay memory or speed effects are pending.
+
+See [Engineering principles](docs/engineering-principles.md).
