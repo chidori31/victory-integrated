@@ -23,7 +23,7 @@ The report describes `cargo build --release --locked -p victory`, Rust 1.98.1, M
 | Identifier | Recorded role | Treatment on the new base |
 | --- | --- | --- |
 | `d80ff395d496facc8f84c2199b0910252822cf3f` — I3 | Historical integration and comparison build | Preserve as a control; do not merge its whole tree into d12. |
-| `ba9df4ad1320305f6d8bfecd6fa72ef450fc8fc0` — G1 | Reported independent integration-side depth-publication fix and synthetic reproducer; parent I3 | Candidate for a bounded port; not yet ported to d12. |
+| `ba9df4ad1320305f6d8bfecd6fa72ef450fc8fc0` — G1 | Independent integration-side depth-publication fix and synthetic reproducer, parent I3 | Ported in local candidate `1b0d5657fb5792c8b8cccfa4202a9aee48cb2cea`. The baseline export stays at d12. |
 | `40150eb732614b92f5264829c961a1b6b5524b70` | NVIDIA record-count adaptation; parent I3 | Credit donor work and the adaptation separately; not an independent invention. |
 | `e765c7a1daf10265376cc0c7034dce11d4a3bee3` — N3 | Diagnostic work | Preserve separately; do not describe it as an integrated performance fix. |
 
@@ -41,7 +41,7 @@ The [pinned host implementation](https://github.com/trustno1-coder/VIctory-NVIDI
 2. Extend the restoration test with a shader that actually consumes root constants, a root CBV, and resource/sampler descriptor tables. Exercise real heap changes and a subsequent guest draw without guest rebinding, retaining the RTV replacement check. Changing root signatures invalidates previous arguments; changing heaps invalidates descriptor-table state. See Microsoft's [root-signature semantics](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-a-root-signature) and [heap semantics](https://learn.microsoft.com/en-us/windows/win32/direct3d12/setting-descriptor-heaps).
 3. Verify descriptor lifetime across exhaustion and list boundaries with distinct synthetic resources. Increased inline-pass frequency must not overwrite descriptors still referenced by pending GPU work. Run the small relevant validation set with GBV `FLAGS_NONE`: previous `DISABLE_STATE_TRACKING` runs omitted resource-state validation, although descriptors and heaps remained checked. See [Microsoft's GBV flag definition](https://learn.microsoft.com/en-us/windows/win32/api/d3d12sdklayers/ne-d3d12sdklayers-d3d12_gpu_based_validation_flags).
 
-Keep the original d12 build available for short bank/boat comparisons. G1 is a correctness candidate, not an established FPS improvement.
+The local port passed all three checks and the targeted RTX 5060 Ti and WARP runs with the debug layer and GBV `FLAGS_NONE`. Workspace validation remains incomplete. The two observed indirect-test failures were reproduced on unmodified d12.
 
 ## Source and publication handling
 

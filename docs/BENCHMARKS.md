@@ -48,6 +48,17 @@ Report actual active work on the frame's critical path. Separate CPU execution f
 
 A second boat capture used the exact pinned executable and a copied save and cache. Its live PresentMon CSV contains 364 Application display marks from one swapchain. The 363 intervals span 24.537 s, yielding 14.79 recorded display intervals per second. Median, p95 and p99 are 60.18, 105.05 and 140.76 ms. The recorder saw no focus change. WPR saved an ETL for the same interval. Independent offline decoding covered only part of the window, so the full series remains subject to that limitation. The bank angles were not recorded in this cycle. The diagnostic trace identifies submission and relay work but leaves their exact contribution on the critical path open.
 
-W1 is an isolated texture-queue ordering candidate. The equivalence oracle passed 128 comparisons, and a focused release test passed. The synthetic case with max=4096, again=4096 and fresh=12288 measured median 558.1 → 276.6 microseconds. The game remained open outside a capture. The in-game frequency and A/B change are unmeasured.
+The W1 texture-queue ordering experiment passed 128 equivalence comparisons and a focused release test. A saturated synthetic case with max=4096, again=4096 and fresh=12288 measured median 558.1 to 276.6 microseconds. Across four synthetic cases sized from queues observed during gameplay, median savings were at most 0.1 microseconds in one 4,000-pair run per case. The game remained open outside a capture.
 
-The G1 port is an isolated correctness candidate based on d12eb1b. The original same-list failure reproduced on RTX 5060 Ti and WARP. The port passed four synthetic tests in each adapter/validation combination, including full GPU-based state tracking. These cover both format families, restoration of four root arguments with RTV identity, and immutable depth SRV descriptors through rollover. Applicability to real gameplay remains to be measured. Neither experimental source change is part of the baseline tree exported here.
+The operator confirmed the same continuous boat route and the same visible rendering on W1-A and W1-B. Each 25-second PresentMon session registered one swapchain and no focus changes. Both launches used Series S, system D3D12 10.0.26100.10068, NVIDIA driver 32.0.16.2140, and frame generation off.
+
+| Boat pass | Application displays | Intervals / seconds | Display intervals/s | Median / p95 / p99, ms | Calls eligible for W1 |
+| --- | ---: | ---: | ---: | --- | ---: |
+| A, original ordering | 306 | 305 / 24.352 | 12.52 | 69.98 / 130.03 / 395.62 | 0 / 632 |
+| B, W1 | 286 | 285 / 24.662 | 11.56 | 75.12 / 134.99 / 482.40 | 0 / 592 |
+
+Both passes used the ordinary ordering path for every observed call. The frame-time difference provides no estimate of the fast path's effect. W1 stays outside the integration on the evidence from this route. Other scenes remain unmeasured.
+
+The G1 port is an isolated correctness candidate based on d12eb1b. The original same-list failure reproduced on RTX 5060 Ti and WARP. The port passed four synthetic tests in each adapter/validation combination, including full GPU-based state tracking. These cover both format families, restoration of four root arguments with RTV identity, and immutable depth SRV descriptors through rollover.
+
+The operator reported no new visible lighting, water, or object defects on the same boat route in G1. That separate capture recorded 432 Application displays and 431 intervals in 24.752 seconds, or 17.41 intervals/s. Median, p95 and p99 were 50.05, 65.05 and 186.94 ms. Repeated comparisons and a calibrated measure of instrumentation overhead are still pending. One run per variant cannot attribute the difference to G1. Both candidates remain outside the exported baseline tree.
