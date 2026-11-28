@@ -2177,3 +2177,35 @@ mod tests {
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
     }
 }
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+pub(crate) struct TestViewHeap(This);
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+impl TestViewHeap {
+    pub(crate) fn new() -> Self {
+        #[repr(C)]
+        struct Extended {
+            desc: HeapDesc,
+            placement: Placement,
+        }
+        let input = Extended {
+            desc: HeapDesc { kind: VIEWS_KIND, count: 2, flags: SHADER_VISIBLE, nodes: 0 },
+            placement: Placement { address: 0, size: 0 },
+        };
+        let mut heap: This = std::ptr::null();
+        assert_eq!(create_heap(std::ptr::null(), &input.desc, &HEAP_IIDS[0], &mut heap), object::S_OK);
+        Self(heap)
+    }
+
+    pub(crate) fn heap(&self) -> &Heap {
+        heap(self.0)
+    }
+}
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+impl Drop for TestViewHeap {
+    fn drop(&mut self) {
+        release(self.0);
+    }
+}

@@ -881,6 +881,11 @@ fn create() -> windows::core::Result<Host> {
                         D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING
                     };
                     d2.SetGPUBasedValidationFlags(flags);
+                    #[cfg(test)]
+                    if crate::switch::on("G1_GBV_FULL_TRACKING") {
+                        assert!(l.cast::<ID3D12Debug1>().is_ok(), "GBV enable interface");
+                        eprintln!("GBV full tracking flags={}", flags.0);
+                    }
                     tracing::info!(?flags, "GPU-based validation flags");
                 }
                 tracing::info!("GPU-based validation on");
@@ -11671,3 +11676,27 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+impl Host {
+    pub(crate) fn test_gated_flight<T>(&self, list: &HostList, change: impl FnOnce() -> T) -> T {
+        struct Gate(ID3D12Fence);
+        impl Drop for Gate {
+            fn drop(&mut self) {
+                // SAFETY: the CPU owns the release fence.
+                unsafe { self.0.Signal(1) }.expect("release the test queue");
+                settle_for_fence();
+            }
+        }
+        // SAFETY: the test inserts the gate ahead of its own list.
+        let gate = Gate(unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap());
+        unsafe { self.queue.Wait(&gate.0, 1) }.unwrap();
+        let number = self.execute_own(list);
+        assert!(number > 0 && submissions().1 < number);
+        let result = change();
+        assert!(submissions().1 < number);
+        drop(gate);
+        assert!(submissions().1 >= number);
+        result
+    }
+}

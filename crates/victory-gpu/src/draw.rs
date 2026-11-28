@@ -6036,3 +6036,6 @@ mod record_hash_tests {
         assert!(zeros.iter().all(|h| seen.insert(*h)));
     }
 }
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+mod t1_texture_gpu;
