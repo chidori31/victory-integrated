@@ -2280,7 +2280,9 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let mut scan = crate::timeline::span("sweep: resource registry lock");
     let all = textures();
+    scan.next("sweep: collect resource ages");
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
@@ -2292,8 +2294,10 @@ pub(crate) fn let_go_idle() {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
+        scan.next("sweep: sort resource ages");
         by_age.sort_unstable();
     }
+    scan.next("sweep: resource retirement walk");
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
@@ -2353,6 +2357,7 @@ pub(crate) fn let_go_idle() {
             if first.is_none() {
                 first = Some(at);
             }
+            let _retire = crate::timeline::span("sweep: retire one resource");
             crate::host::retire(host);
         }
     }

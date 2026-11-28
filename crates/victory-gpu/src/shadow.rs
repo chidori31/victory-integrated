@@ -1043,6 +1043,7 @@ impl Flights {
                 None => free.push(*range),
             }
         }
+        let _sort = crate::timeline::span("landing: Flights::done sort");
         free.sort_unstable();
         free
     }
@@ -3016,7 +3017,9 @@ pub(crate) fn let_go_idle() {
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
+        let mut walk = crate::timeline::span("sweep: shadow registry lock");
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        walk.next("sweep: scan shadow registry");
         if map.is_empty() {
             return;
         }
@@ -3038,6 +3041,7 @@ pub(crate) fn let_go_idle() {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
     }
+    let _retire = crate::timeline::span("sweep: retire shadow copies");
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
@@ -3598,9 +3602,16 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        let mut stage = crate::timeline::span("landing: pending lock");
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        stage.next("landing: filter pending");
         if relay() {
-            let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
+            let free = {
+                let mut flights_stage = crate::timeline::span("landing: flights lock");
+                let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+                flights_stage.next("landing: Flights::done");
+                flights.done(ranges)
+            };
             pending.retain(|r| free.binary_search(r).is_err());
         } else {
             pending.retain(|r| !ranges.contains(r));

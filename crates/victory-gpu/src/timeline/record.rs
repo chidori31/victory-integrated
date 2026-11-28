@@ -23,6 +23,8 @@ pub(super) enum Kind {
     /// Lists went to the card: `a` the value signalled behind them, `b` the
     /// place of their timestamps plus one.
     Sent,
+    /// Main host queue milestone: a flight number and its host fence value.
+    Receipt,
     /// A present came back: a frame ends.
     Frame,
     /// The title is told something: `b` is stored at `a` (a fence, or what
@@ -310,6 +312,20 @@ pub(crate) fn told(name: &'static str, at: usize, value: u64) {
     if on() {
         let t = ticks();
         put(Kind::Told, name, (t, t), at as u64, value, 0);
+    }
+}
+
+/// A QPC observation on the main host queue. This records an existing milestone
+/// and never queries, signals, or waits on a fence.
+pub(crate) fn receipt(name: &'static str, number: u64, fence: u64) {
+    if on() {
+        receipt_at(name, number, fence, ticks());
+    }
+}
+
+pub(crate) fn receipt_at(name: &'static str, number: u64, fence: u64, at: u64) {
+    if on() {
+        put(Kind::Receipt, name, (at, at), number, fence, 0);
     }
 }
 

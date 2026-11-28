@@ -449,16 +449,24 @@ fn sweep() {
     {
         return;
     }
+    let mut stage = crate::timeline::span("sweep: diagnostic census");
     #[cfg(feature = "diagnostics")]
     crate::book::check();
+    stage.next("sweep: residency refresh");
     crate::residency::refresh();
+    stage.next("sweep: spare chunk trim");
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
+    stage.next("sweep: pool reclaim");
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    stage.next("sweep: pipeline library");
     crate::pipeline::trim_library();
+    stage.next("sweep: shadow idle");
     crate::shadow::let_go_idle();
+    stage.next("sweep: texture staging idle");
     crate::texture::let_go_idle();
+    stage.next("sweep: resource idle");
     crate::resource::let_go_idle();
 }
 
@@ -3615,6 +3623,8 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
+                #[cfg(feature = "diagnostics")]
+                let observed_at = crate::timeline::on().then(crate::timeline::ticks);
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -3622,6 +3632,19 @@ fn relay_worker() {
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
+                #[cfg(feature = "diagnostics")]
+                if let Some(at) = observed_at {
+                    for item in &items {
+                        if let Late::Run(flight) = item {
+                            let name = if completed == u64::MAX {
+                                "relay: device removed sentinel"
+                            } else {
+                                "relay: host fence observed complete"
+                            };
+                            crate::timeline::receipt_at(name, flight.number, flight.fence, at);
+                        }
+                    }
+                }
                 line.in_hand = items
                     .iter()
                     .filter_map(|l| match l {
@@ -5105,6 +5128,13 @@ impl Host {
         }
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
+        #[cfg(feature = "diagnostics")]
+        let last_pair = crate::timeline::on()
+            .then(|| items.iter().rev().find_map(|item| match item {
+                Late::Run(flight) => Some((flight.number, flight.fence)),
+                _ => None,
+            }))
+            .flatten();
         let mut last = 0;
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
@@ -5112,9 +5142,13 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    #[cfg(feature = "diagnostics")]
+                    crate::timeline::receipt("relay: readbacks begin", flight.number, flight.fence);
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::timeline::receipt("relay: readbacks end", flight.number, flight.fence);
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -5139,6 +5173,10 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
+            #[cfg(feature = "diagnostics")]
+            if let Some((number, fence)) = last_pair {
+                crate::timeline::receipt("relay: finished watermark", number, fence);
+            }
             bury(last);
         }
         stage.next("landing: the rest");
@@ -5180,6 +5218,10 @@ impl Host {
         }
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
+        #[cfg(feature = "diagnostics")]
+        if let Some((number, fence)) = last_pair {
+            crate::timeline::receipt("relay: landing batch complete", number, fence);
+        }
     }
 
     /// After a submission ran, for copies in the card's memory: the pieces
@@ -5679,6 +5721,7 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        stage.next("submit: after lock");
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
         for run in runs {
@@ -5779,7 +5822,10 @@ impl Host {
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
-            self.settle(&mut submitted, WHY_SYNC);
+            {
+                let _settle = crate::timeline::span("sweep: forced settle");
+                self.settle(&mut submitted, WHY_SYNC);
+            }
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -5956,6 +6002,8 @@ impl Host {
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
+            #[cfg(feature = "diagnostics")]
+            crate::timeline::receipt("submit: host fence signalled", this_submission, *submitted);
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();

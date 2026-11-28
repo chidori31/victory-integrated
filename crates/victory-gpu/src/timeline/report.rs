@@ -299,7 +299,7 @@ impl Trace {
                     trace.spans.entry(e.thread).or_default().push(i);
                 }
                 Kind::Frame => trace.frames.push((e.t1, e.thread)),
-                Kind::Told | Kind::Poll | Kind::Sample => {}
+                Kind::Told | Kind::Poll | Kind::Sample | Kind::Receipt => {}
             }
         }
         for waits in trace.waits.values_mut() {
@@ -700,7 +700,8 @@ pub(super) fn chrome(
 ) -> std::io::Result<()> {
     let start = trace.events.first().map_or(0, |e| e.t0);
     let us = |t: u64| t.saturating_sub(start) as f64 * 1e6 / frequency() as f64;
-    write!(out, "{{\"traceEvents\":[\n{{\"ph\":\"M\",\"pid\":1,\"tid\":0,\"name\":\"thread_name\",\"args\":{{\"name\":\"the card\"}}}}")?;
+    let qpc_frequency = frequency();
+    write!(out, "{{\"qpc_origin_ticks\":{start},\"qpc_frequency\":{qpc_frequency},\"traceEvents\":[\n{{\"ph\":\"M\",\"pid\":1,\"tid\":0,\"name\":\"thread_name\",\"args\":{{\"name\":\"the card\"}}}}")?;
     for (id, (_, name, begun)) in &threads.all {
         let name = if name.is_empty() { names.of(*begun + 1) } else { name.clone() };
         write!(
@@ -714,6 +715,11 @@ pub(super) fn chrome(
         let (pid, tid, cpu) = (1, e.thread, e.cpu);
         match e.kind {
             Kind::Wake => {}
+            Kind::Receipt => write!(
+                out,
+                ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"host receipt\",\"name\":\"{}\",\"args\":{{\"flight\":{},\"fence\":{}}}}}",
+                escaped(e.name), e.a, e.b
+            )?,
             Kind::Told => write!(
                 out,
                 ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"told\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"value\":\"{:#x}\"}}}}",
@@ -826,6 +832,24 @@ mod tests {
 
     fn causes(parts: &[Part]) -> Vec<(u32, u64, u64, &str)> {
         parts.iter().map(|p| (p.thread, p.from, p.to, p.cause.as_str())).collect()
+    }
+
+    #[test]
+    fn host_receipts_export_flight_and_fence_without_creating_a_gpu_run() {
+        let trace = Trace::new(
+            vec![
+                event(Kind::Receipt, "relay: host fence observed complete", 7, (100, 100), 4, 9),
+                event(Kind::Receipt, "relay: device removed sentinel", 7, (200, 200), 5, 10),
+            ],
+            &[],
+        );
+        let mut out = Vec::new();
+        chrome(&trace, &mut Names::new(), &[], &Threads::default(), &mut out).unwrap();
+        let out = std::str::from_utf8(&out).unwrap();
+        assert!(out.contains(r#""cat":"host receipt","name":"relay: host fence observed complete","args":{"flight":4,"fence":9}"#));
+        assert!(out.contains(r#""cat":"host receipt","name":"relay: device removed sentinel","args":{"flight":5,"fence":10}"#));
+        assert!(out.contains(r#""qpc_origin_ticks":100,"qpc_frequency":"#));
+        assert!(trace.runs.is_empty());
     }
 
     /// The present's thread waited for the title's, which waited for the

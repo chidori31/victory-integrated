@@ -538,7 +538,9 @@ pub(crate) fn let_go() -> [u64; 2] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    let mut walk = crate::timeline::span("sweep: texture staging lock");
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    walk.next("sweep: texture staging retain and release");
     let Some(map) = map.as_mut() else {
         return;
     };
