@@ -128,6 +128,8 @@ pub(crate) struct HostHeap {
     /// list resetting after a title heap was replaced at the same address does
     /// not free slots belonging to the new heap.
     id: u64,
+    changes: HeapChanges,
+    pub(crate) bake_served: std::sync::atomic::AtomicU64,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -850,19 +852,80 @@ impl Spans {
 /// (DirectStorage's reads into physical pages, at the addresses the title
 /// has them mapped; `crate::watch::title_memory_written`), since a texture
 /// pass last took the ranges ([`page_written`]). Kept apart from
-/// [`REMAPPED`] so that what such writes do is counted by itself.
-static PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-/// Physical-page writes retained specifically for one-shot decoration/ped
-/// texture bakes when `VICTORY_PAGE_WRITES` bit 2 is off (the default): normal
-/// frames stay free of queue flooding while every bake still sees freshly
-/// DirectStorage-streamed texture bytes immediately instead of waiting on
-/// `RECHECK_FRAMES`.
-static BAKE_PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// remap notifications so that such writes are counted separately.
+const REMAP_NOTICE: usize = 0;
+const WRITE_NOTICE: usize = 1;
+const BAKE_NOTICE: usize = 2;
+type NoticeQueues = [Vec<(u64, u64)>; 3];
 
-/// Since the start: such ranges kept for a pass; ranges dropped because no
-/// pass took them; slots of placed textures that held bytes of them when a
-/// pass took them; of those, the slots whose texture had been uploaded
-/// before the write (out of the queue, or in it after an upload): they are
+// Producers hold only this mutex, never a heap lock. Consumption takes a
+// queue out before consulting placed spans or the texture queue.
+static HEAP_NOTICES: Mutex<std::collections::BTreeMap<u64, NoticeQueues>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+struct HeapChanges(u64);
+
+impl HeapChanges {
+    fn new(id: u64, sampler: bool) -> Self {
+        if !sampler {
+            HEAP_NOTICES.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Default::default());
+        }
+        Self(id)
+    }
+
+    fn take(&self, kind: usize) -> Vec<(u64, u64)> {
+        HEAP_NOTICES.lock().unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.0).map_or_else(Vec::new, |queues| std::mem::take(&mut queues[kind]))
+    }
+
+    fn any(&self) -> bool {
+        HEAP_NOTICES.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&self.0).is_some_and(|queues| queues.iter().any(|q| !q.is_empty()))
+    }
+
+    fn bake(&self, ranges: Vec<(u64, u64)>) {
+        let mut all = HEAP_NOTICES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(queues) = all.get_mut(&self.0) {
+            for range in ranges {
+                push_notice(&mut queues[BAKE_NOTICE], range, 1 << 14);
+            }
+        }
+    }
+}
+
+impl Drop for HeapChanges {
+    fn drop(&mut self) {
+        HEAP_NOTICES.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+fn push_notice(queue: &mut Vec<(u64, u64)>, (start, end): (u64, u64), limit: usize) -> bool {
+    if let Some(last) = queue.last_mut()
+        && last.0 <= end && start <= last.1
+    {
+        *last = (last.0.min(start), last.1.max(end));
+        return false;
+    }
+    if queue.len() >= limit {
+        let envelope = queue.iter().fold((start, end), |(lo, hi), &(a, b)| (lo.min(a), hi.max(b)));
+        queue.clear();
+        queue.push(envelope);
+        return true;
+    }
+    queue.push((start, end));
+    false
+}
+
+fn publish_notice(kind: usize, range: (u64, u64), overflow: &std::sync::atomic::AtomicU64) {
+    let mut all = HEAP_NOTICES.lock().unwrap_or_else(|e| e.into_inner());
+    for queues in all.values_mut() {
+        if push_notice(&mut queues[kind], range, 1 << 15) {
+            overflow.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Since the start: page writes, conservative queue coalescences, slots
 /// the ones that kept the bytes from before, and the ones made due when
 /// `VICTORY_PAGE_WRITES` asks for it.
 pub(crate) static PAGE_WRITES: [std::sync::atomic::AtomicU64; 4] =
@@ -880,30 +943,13 @@ const PAGE_WRITE_AFTER: u64 = 2;
 /// ranges; locks one mutex and calls nothing.
 pub(crate) fn page_written(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    /// Ranges kept until a pass takes them.
-    const MOST: usize = 1 << 15;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
+    if end <= start || end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
-    let mut ranges = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     PAGE_WRITES[0].fetch_add(1, Relaxed);
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
-    }
-    if ranges.len() >= MOST {
-        PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
+    publish_notice(WRITE_NOTICE, (start, end), &PAGE_WRITES[1]);
 }
-
-/// Title memory the runtime mapped, unmapped or is about to write since a
-/// texture pass last took the ranges ([`remapped`]).
-static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 /// The lowest start and the highest end of any span of [`Spans`] so far
 /// (the start is `u64::MAX` until there is one): what the runtime does to
@@ -942,28 +988,12 @@ fn stale_rule() -> Rule {
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    /// Ranges kept until a pass takes them.
-    const MOST: usize = 1 << 15;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
+    if end <= start || end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
-    let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
     STALE[1].fetch_add(1, Relaxed);
-    // Pages are mapped one after the other.
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
-    }
-    if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
-        STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
+    publish_notice(REMAP_NOTICE, (start, end), &STALE[2]);
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -2046,8 +2076,11 @@ impl HostHeap {
             })
             .flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let h = HostHeap {
-            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id,
+            changes: HeapChanges::new(id, sampler),
+            bake_served: std::sync::atomic::AtomicU64::new(0),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -2374,8 +2407,7 @@ impl HostHeap {
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = self.queue(super::queue_site::OTHER).writes;
-        let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+        (writes, self.changes.any())
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -2464,7 +2496,7 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
-        let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut ranges = self.changes.take(REMAP_NOTICE);
         if ranges.is_empty() {
             return 0;
         }
@@ -2521,23 +2553,14 @@ impl HostHeap {
     /// are left to their draws. Counted either way; returns how many slots
     /// it made due.
     fn texture_slots_page_written(&self, frame: u64) -> usize {
-        let ranges = std::mem::take(&mut *PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let ranges = self.changes.take(WRITE_NOTICE);
         if ranges.is_empty() {
             return 0;
         }
         let due = crate::watch::page_writes() & 2 != 0;
         let made_due = self.slots_written_under(&ranges, frame, due)[2];
         if !due {
-            let mut kept = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-            kept.extend(ranges);
-            if kept.len() > 256 {
-                join(&mut kept);
-                const MOST: usize = 1 << 14;
-                if kept.len() > MOST {
-                    let drop_n = kept.len() - MOST;
-                    kept.drain(..drop_n);
-                }
-            }
+            self.changes.bake(ranges);
         }
         made_due
     }
@@ -2546,7 +2569,7 @@ impl HostHeap {
     /// writes (DirectStorage completions) immediately (`due = frame`) right
     /// before a one-shot ped/decoration bake draw.
     pub(crate) fn texture_slots_bake_written(&self, frame: u64) -> usize {
-        let mut ranges = std::mem::take(&mut *BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut ranges = self.changes.take(BAKE_NOTICE);
         if ranges.is_empty() {
             return 0;
         }
@@ -5615,7 +5638,7 @@ mod tests {
     }
 
     /// The table of the first review, plus the counterexample it found: 100
-    /// bytes of buffer, an offset of 112 — the clamp this replaced viewed bytes
+    /// bytes of buffer, an offset of 112 вЂ” the clamp this replaced viewed bytes
     /// 96 to 99, which the request had asked nothing about.
     #[test]
     fn the_range_stays_inside_the_buffer() {
@@ -6512,15 +6535,52 @@ mod tests {
             let write = h.texture_slots_due(u64::MAX, 8).0[0].1;
             h.texture_slot_done(slot, write, None);
         }
-        for frame in [50, 52] {
+        for (frame, order) in [(50, [(&heap, 1), (&other, 3)]), (52, [(&other, 3), (&heap, 1)])] {
             remapped(at as usize, len as usize);
-            for (h, slot) in [(&heap, 1), (&other, 3)] {
+            for (h, slot) in order {
+                assert!(h.texture_news().1);
                 assert_eq!(h.texture_slots_remapped(frame), 1);
                 let (index, write) = h.texture_slots_due(frame + 1, 8).0[0];
                 assert_eq!(index, slot);
                 h.texture_slot_done(slot, write, None);
+                assert_eq!(h.texture_slots_remapped(frame + 1), 0);
+                assert!(!h.texture_news().1);
             }
         }
+        page_written(at as usize, len as usize);
+        for (h, slot) in [(&heap, 1), (&other, 3)] {
+            let due = crate::watch::page_writes() & 2 != 0;
+            assert_eq!(h.texture_slots_page_written(60), usize::from(due));
+            if due {
+                assert_eq!(h.texture_slots_due(62, 8).0[0].0, slot);
+            } else {
+                assert!(h.texture_news().1);
+                assert_eq!(h.texture_slots_bake_written(60), 1);
+                assert_eq!(h.texture_slots_due(60, 8).0[0].0, slot);
+            }
+        }
+    }
+
+    #[test]
+    fn t1_overflow_and_subscription_lifetime() {
+        let mut ranges = vec![(16, 32), (56, 64)];
+        assert!(push_notice(&mut ranges, (40, 48), 2));
+        assert_eq!(ranges, [(16, 64)]);
+        let next = || NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let a = HeapChanges::new(next(), false);
+        let doomed = HeapChanges::new(next(), false);
+        let id = doomed.0;
+        publish_notice(REMAP_NOTICE, (1, 2), &STALE[2]);
+        assert_eq!(a.take(REMAP_NOTICE), [(1, 2)]);
+        assert_eq!(a.take(REMAP_NOTICE), []);
+        assert!(doomed.any());
+        drop(doomed);
+        assert!(!HEAP_NOTICES.lock().unwrap().contains_key(&id));
+        let new = HeapChanges::new(next(), false);
+        assert!(!new.any());
+        publish_notice(REMAP_NOTICE, (3, 4), &STALE[2]);
+        assert_eq!(a.take(REMAP_NOTICE), [(3, 4)]);
+        assert_eq!(new.take(REMAP_NOTICE), [(3, 4)]);
     }
 
     /// A write of no placed texture view forgets the slot in the spans

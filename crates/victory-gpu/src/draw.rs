@@ -212,11 +212,6 @@ fn recheck_soon() -> bool {
 /// look reads 48 KiB, and a frame bakes up to sixteen times).
 const BAKE_AHEAD: [u64; 2] = [12, 2];
 
-/// What [`crate::descriptor::host::HostHeap::texture_news`] said when the
-/// pass before a bake last served all there was, plus one (0: it did not):
-/// until something is new, the next bakes of the frame need no pass.
-static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
-
 /// The counts [`State::bring_bake_sources`] keeps, since the start: bake
 /// draws; sources found; of them, already what title memory holds; slots
 /// that showed another view; textures without a host copy yet; host
@@ -2928,7 +2923,7 @@ impl State {
                         || !exact
                         || {
                             let (writes, noted) = host.texture_news();
-                            noted || BAKE_SERVED.load(Ordering::Relaxed) != writes + 1
+                            noted || host.bake_served.load(Ordering::Relaxed) != writes + 1
                         });
                 let mut served = false;
                 if run_pass {
@@ -2944,7 +2939,7 @@ impl State {
                             "a draw of the title's decoration bake: textures picked by index are uploaded synchronously first (VICTORY_BAKE_TEXTURES_MS=0: not)"
                         );
                     }
-                    BAKE_SERVED.store(0, Ordering::Relaxed);
+                    host.bake_served.store(0, Ordering::Relaxed);
                     PASS_BUDGET.set(Some((left, 2 << 30, true)));
                     served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
                     PASS_BUDGET.set(None);
@@ -2970,7 +2965,7 @@ impl State {
                 host.texture_slots_flip();
                 drop(sync.keep);
                 if run_pass && served && exact {
-                    BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+                    host.bake_served.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }
                 BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
                 return;
@@ -2985,7 +2980,7 @@ impl State {
             }
             if !first && exact {
                 let (writes, noted) = host.texture_news();
-                if !noted && BAKE_SERVED.load(Ordering::Relaxed) == writes + 1 {
+                if !noted && host.bake_served.load(Ordering::Relaxed) == writes + 1 {
                     return;
                 }
             }
@@ -3285,7 +3280,7 @@ impl State {
         };
         HEAP_TEXTURE_PASSES[kind].fetch_add(1, Ordering::Relaxed);
         if sync.is_none() {
-            BAKE_SERVED.store(0, Ordering::Relaxed);
+            host.bake_served.store(0, Ordering::Relaxed);
         }
         let mut served = true;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
@@ -3705,7 +3700,7 @@ impl State {
         // Told before anything after the loop looks at the queue.
         tells.flush();
         if sync.is_none() && baking && served {
-            BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+            host.bake_served.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
         let took = began.elapsed().as_nanos() as u64;
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
