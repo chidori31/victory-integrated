@@ -50,3 +50,7 @@ The donor declares `GPL-3.0-or-later` in its manifest and README. Preserve the [
 The donor's [asset policy](https://github.com/trustno1-coder/VIctory-NVIDIA/blob/d12eb1b23da4cad2f551a3dd49e82a87e564122a/docs/asset-policy.md) explicitly excludes `crates/victory-formats/src/bcpack-tables.bin` from its repository license. Its presence upstream is not publication clearance. Exclude that file from a new export unless its redistribution basis is established separately; document any resulting build limitation without weakening existing policy enforcement.
 
 Keep game files, extracted or translated game shaders, caches, saves, screenshots, traces, dumps, credentials, and local secrets outside the publication package. Review the proposed upload history as well as its current tree. If that history contains excluded material, prepare a clean, attributed export for the new repository while preserving the original checkout and history locally. Do not rewrite or force-push the original repository. Any later publication record must identify the actual uploaded revision and its checks; this handoff records no such upload.
+
+## T1 and I6
+
+Local I6 commit: `5cf27b01d76cf3b763153b85f745d0f60a2a4748`. T1 production change: `21845604a90eb31ff8e296b76425f4b206870dcc`. The private export reapplies the three original T1 commits on the audited I5 source export and preserves their authors. The release is a local artifact, with app-local Agility SDK used only by the separate GPU tests.

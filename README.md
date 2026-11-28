@@ -109,3 +109,7 @@ Game files, extracted shaders, pipeline caches, saves, raw captures and credenti
 I5 adds D2 on experimental I4. Local commit 102efcdc4b3867feb0ccffac87203892a551fcea. D2 reduces duplicate placed descriptor keys caused by padding, preserving initialized fields and conservative handling of unknown dimensions. On RTX 5060 Ti and WARP, an independent shader read/write test passed with the debug layer and with full GPU-based validation. Rewriting the guest descriptors and reusing the old guest addresses preserved the three expected readback values. The integrated placed test group passed 10 tests. Sustained gameplay memory or speed effects are pending.
 
 See [Engineering principles](docs/engineering-principles.md).
+
+## Experimental I6
+
+The local I6 candidate combines I5 with T1. T1 delivers texture mapping and write notifications to every live view heap. A synthetic two-heap texture test passed on RTX 5060 Ti and WARP with full GPU-based validation. It checks the original pixels in previously recorded and in-flight work and the new pixels after the normal update. I6 gameplay testing is pending. W2 and M4 diagnostics are separate from I6.
