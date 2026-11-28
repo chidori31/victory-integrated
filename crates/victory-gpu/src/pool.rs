@@ -249,6 +249,9 @@ impl<B: Clone> Pool<B> {
         // small texture. Existing free ranges remain usable during backoff.
         #[cfg(feature = "diagnostics")]
         if crate::switch::on("VICTORY_POOL_TRACE") {
+            let totals = pool_totals::<B>();
+            totals[0].fetch_add(1, Ordering::Relaxed);
+            totals[if found.is_some() { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
             static EVENTS: AtomicU64 = AtomicU64::new(0);
             let event = EVENTS.fetch_add(1, Ordering::Relaxed);
             if event < 64 || event.is_power_of_two() {
@@ -298,6 +301,10 @@ impl<B: Clone> Pool<B> {
 
     fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
         if now < self.retry_growth_at {
+            #[cfg(feature = "diagnostics")]
+            if crate::switch::on("VICTORY_POOL_TRACE") {
+                pool_totals::<B>()[6].fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         }
         #[cfg(feature = "diagnostics")]
@@ -305,6 +312,12 @@ impl<B: Clone> Pool<B> {
         let block = make();
         #[cfg(feature = "diagnostics")]
         if let Some(start) = start {
+            let totals = pool_totals::<B>();
+            totals[3].fetch_add(1, Ordering::Relaxed);
+            totals[if block.is_some() { 4 } else { 5 }].fetch_add(1, Ordering::Relaxed);
+            if block.is_some() {
+                totals[7].fetch_add(BLOCK, Ordering::Relaxed);
+            }
             static GROW: AtomicU64 = AtomicU64::new(0);
             let event = GROW.fetch_add(1, Ordering::Relaxed);
             if event < 64 || event.is_power_of_two() {
@@ -397,7 +410,24 @@ pub(crate) fn texture_room() -> u64 {
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
+static POOL_TOTALS: [[AtomicU64; 8]; 2] =
+    [const { [const { AtomicU64::new(0) }; 8] }; 2];
+
+#[cfg(feature = "diagnostics")]
+fn pool_totals<B>() -> &'static [AtomicU64; 8] {
+    &POOL_TOTALS[usize::from(std::any::type_name::<B>() == std::any::type_name::<Upload>())]
+}
+
+#[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
+    if crate::switch::on("VICTORY_POOL_TRACE") {
+        for (pool, totals) in ["textures", "staging"].into_iter().zip(&POOL_TOTALS) {
+            let [requests, reuse, growth_needed, attempted, succeeded, failed, backoff, added_bytes] =
+                totals.each_ref().map(|n| n.load(Ordering::Relaxed));
+            tracing::info!(target: "victory_gpu::pool_probe", pool, requests, reuse, growth_needed,
+                attempted, succeeded, failed, backoff, added_bytes, "pool totals");
+        }
+    }
     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
 }
 
@@ -940,5 +970,10 @@ fn night_m4_fragmentation_charges_another_block() {
     assert_eq!(pool.blocks(), 1);
     let (_, _, _) = pool.take(24 * mib, 65536, 2, make).unwrap();
     assert_eq!(pool.blocks(), 2);
+    if crate::switch::on("VICTORY_POOL_TRACE") {
+        let measured = pool_totals::<i32>().each_ref().map(|n| n.load(Ordering::Relaxed));
+        assert_eq!(measured, [5, 3, 2, 2, 2, 0, 0, 2 * BLOCK]);
+        eprintln!("M4 totals={measured:?}");
+    }
     eprintln!("M4 requested_mib=24 free_before_mib=32 largest_mib=16 growth_mib=64");
 }
